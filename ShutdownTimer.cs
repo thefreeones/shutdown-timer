@@ -13,7 +13,7 @@ namespace ShutdownTimerApp
     // 版本信息（开源发布用）
     internal static class VersionInfo
     {
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
         public const string Name = "定时关机助手";
         public const string Description = "轻量级定时关机/重启/注销/睡眠工具（C# WinForms）";
         public const string RepoUrl = "https://github.com/";
@@ -253,6 +253,87 @@ namespace ShutdownTimerApp
             }
         }
 
+        // ---- Windows API 关机/重启（自定义弹窗文案，避免 shutdown.exe 的"注销"误导文案）----
+        // shutdown.exe /s 的系统通知英文是 "You're about to be signed out"，微软中文本地化成
+        // "即将注销你的登录"，但 /s 实际执行的是关闭计算机。改用 API + 自定义文案彻底规避。
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool InitiateSystemShutdownEx(
+            string lpMachineName, string lpMessage, uint dwTimeout,
+            bool bForceAppsClosed, bool bRebootAfterShutdown, uint dwReason);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool AbortSystemShutdown(string lpMachineName);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out LUID lpLuid);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges,
+            ref TOKEN_PRIVILEGES NewState, uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private const uint TOKEN_ADJUST_PRIVILEGES = 0x20;
+        private const uint TOKEN_QUERY = 0x08;
+        private const uint SE_PRIVILEGE_ENABLED = 0x02;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LUID { public uint LowPart; public uint HighPart; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LUID_AND_ATTRIBUTES { public LUID Luid; public uint Attributes; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TOKEN_PRIVILEGES { public uint PrivilegeCount; public LUID_AND_ATTRIBUTES Privileges; }
+
+        // InitiateSystemShutdownEx 需要 SeShutdownPrivilege，显式启用（shutdown.exe 内部同样会启用）
+        private static void EnableShutdownPrivilege()
+        {
+            IntPtr hToken;
+            if (!OpenProcessToken(Process.GetCurrentProcess().Handle,
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out hToken)) return;
+            try
+            {
+                LUID luid;
+                if (!LookupPrivilegeValue(null, "SeShutdownPrivilege", out luid)) return;
+                TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+                tp.PrivilegeCount = 1;
+                tp.Privileges.Luid = luid;
+                tp.Privileges.Attributes = SE_PRIVILEGE_ENABLED;
+                AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+            }
+            finally { CloseHandle(hToken); }
+        }
+
+        // 发起系统级延迟关机/重启（dwTimeout 单位：秒）。返回 0=成功，否则 Win32 错误码
+        public static int InitiateShutdown(string action, int timeoutSeconds, out string errorText)
+        {
+            errorText = "";
+            EnableShutdownPrivilege();
+            bool reboot = action == "restart";
+            string message = "即将" + (reboot ? "重启" : "关机") + "。\n请保存好你的工作。";
+            if (InitiateSystemShutdownEx(null, message, (uint)timeoutSeconds, false, reboot, 0))
+                return 0;
+            int err = Marshal.GetLastWin32Error();
+            errorText = "Win32 错误 " + err;
+            return err;
+        }
+
+        // 取消挂起的系统关机/重启计划。返回 0=成功取消，否则 Win32 错误码
+        public static int AbortShutdown(out string errorText)
+        {
+            errorText = "";
+            if (AbortSystemShutdown(null)) return 0;
+            int err = Marshal.GetLastWin32Error();
+            errorText = "Win32 错误 " + err;
+            return err;
+        }
+
         public static int Run(string args, out string output)
         {
             return RunExe("shutdown.exe", args, out output);
@@ -330,6 +411,26 @@ namespace ShutdownTimerApp
             return ShutdownUtil.RunExe(Schtasks, args, out output);
         }
 
+        // 一次性计划任务名（非重复关机/重启用，与重复计划任务 ShutdownTimer 区分）
+        public const string TaskNameOnce = "ShutdownTimerOnce";
+
+        // 创建一次性计划任务（非重复关机/重启：到点立即执行 shutdown /s /t 0）。
+        // 不用 shutdown /t 系统倒计时——Win11 会弹"即将注销你的登录"固定误导文案，
+        // 任何程序都改不了；计划任务到点立即执行则完全不弹系统倒计时通知
+        public static int CreateOnce(string time, string action, out string output)
+        {
+            string tr = "\"" + ShutdownUtil.GetActionCommand(action) + "\"";
+            string args = "/create /tn " + TaskNameOnce + " /tr " + tr
+                + " /sc once /st " + time + " /f";
+            return ShutdownUtil.RunExe(Schtasks, args, out output);
+        }
+
+        // 删除一次性计划任务
+        public static int DeleteOnce(out string output)
+        {
+            return ShutdownUtil.RunExe(Schtasks, "/delete /tn " + TaskNameOnce + " /f", out output);
+        }
+
         // 删除任务
         public static int Delete(out string output)
         {
@@ -371,7 +472,7 @@ namespace ShutdownTimerApp
         public static readonly float BodySize = 10F;
         public static readonly float SmallSize = 9F;
         public static readonly float ButtonSize = 10.5F;
-        public static readonly float MonoSize = 26F;
+        public static readonly float StatusSize = 18F;      // 状态大字（中文字体，勿用等宽字体渲染中文）
 
         public static Font ScaleFont(Font f, float factor)
         {
@@ -750,9 +851,10 @@ namespace ShutdownTimerApp
             // 直接用主窗口的 DPI 缩放（Show() 出来的窗口 OnLoad 时 GetDpiForWindow 会返回 96）
             float scale = _scale;
 
-            var fontTitle = new Font("Microsoft YaHei UI", 11F * scale, FontStyle.Bold);
-            var fontBody = new Font("Microsoft YaHei UI", 10F * scale);
-            var fontBtn = new Font("Microsoft YaHei UI", 10F * scale, FontStyle.Bold);
+            // pt 单位字体自动按 DPI 渲染，不乘 scale（乘了双重放大导致文字底部裁切）
+            var fontTitle = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold);
+            var fontBody = new Font("Microsoft YaHei UI", 10F);
+            var fontBtn = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
 
             ClientSize = new Size((int)(360 * scale), (int)(150 * scale));
 
@@ -851,7 +953,7 @@ namespace ShutdownTimerApp
 
         // 高 DPI 缩放（OnLoad 中初始化，窗口定位后才能拿到真实 DPI）
         private float _scale = 1F;
-        private Font _fontTitle, _fontSubtitle, _fontBody, _fontSmall, _fontButton, _fontMono;
+        private Font _fontTitle, _fontSubtitle, _fontBody, _fontSmall, _fontButton, _fontStatus;
 
         // 动态布局：设置卡 + 时间输入/星期标签引用（UpdateModeEnabled 切换可见性与卡片高度）
         private RoundedPanel _grpSettings;
@@ -889,13 +991,17 @@ namespace ShutdownTimerApp
             _scale = dpi / 96F;
             if (_scale < 1F) _scale = 1F;
 
-            Font = new Font("Microsoft YaHei UI", 9F * _scale);
-            _fontTitle = new Font("Microsoft YaHei UI", Theme.TitleSize * _scale, FontStyle.Bold);
-            _fontSubtitle = new Font("Microsoft YaHei UI", Theme.SubtitleSize * _scale);
-            _fontBody = new Font("Microsoft YaHei UI", Theme.BodySize * _scale);
-            _fontSmall = new Font("Microsoft YaHei UI", Theme.SmallSize * _scale);
-            _fontButton = new Font("Microsoft YaHei UI", Theme.ButtonSize * _scale, FontStyle.Bold);
-            _fontMono = new Font("Consolas", Theme.MonoSize * _scale, FontStyle.Bold);
+            // 注意：Font 用 pt 单位（默认 GraphicsUnit.Point），GDI 会按窗口真实 DPI 自动换算物理像素，
+            // 所以这里【不能再乘 _scale】——否则 150% DPI 下字号变成 ×2.25 双重放大，
+            // 文字比控件高导致底部裁切（2026-08-20 实测：9pt×1.5@144DPI=27px vs 控件24px → 裁3px）。
+            Font = new Font("Microsoft YaHei UI", 9F);
+            _fontTitle = new Font("Microsoft YaHei UI", Theme.TitleSize, FontStyle.Bold);
+            _fontSubtitle = new Font("Microsoft YaHei UI", Theme.SubtitleSize);
+            _fontBody = new Font("Microsoft YaHei UI", Theme.BodySize);
+            _fontSmall = new Font("Microsoft YaHei UI", Theme.SmallSize);
+            _fontButton = new Font("Microsoft YaHei UI", Theme.ButtonSize, FontStyle.Bold);
+            // 状态大字：必须用中文字体。Consolas 等宽字体无中文形，渲染中文会 fallback 导致字形窄高、字距异常、垂直裁剪
+            _fontStatus = new Font("Microsoft YaHei UI", Theme.StatusSize, FontStyle.Bold);
 
             ClientSize = new Size((int)(460 * _scale), (int)(502 * _scale));
 
@@ -1120,46 +1226,46 @@ namespace ShutdownTimerApp
             // 时间模式（分段 chip：倒计时 / 指定时间）
             var lblTime = new Label();
             lblTime.Text = "时间";
-            lblTime.Bounds = Rect(16, 40, 40, 20);
+            lblTime.Bounds = Rect(16, 40, 44, 20);
             lblTime.Font = _fontSmall;
             lblTime.ForeColor = Theme.TextDim;
             _grpSettings.Controls.Add(lblTime);
 
             rbCountdown.Text = "倒计时";
-            rbCountdown.Bounds = Rect(64, 34, 84, 30);
+            rbCountdown.Bounds = Rect(76, 34, 84, 30);
             rbCountdown.Checked = true;
             rbCountdown.Font = _fontBody;
             _grpSettings.Controls.Add(rbCountdown);
 
             rbAtTime.Text = "指定时间";
-            rbAtTime.Bounds = Rect(156, 34, 96, 30);
+            rbAtTime.Bounds = Rect(168, 34, 96, 30);
             rbAtTime.Font = _fontBody;
             _grpSettings.Controls.Add(rbAtTime);
 
             // 时间输入区（倒计时：分钟框；指定时间：时:分框；按模式切换可见性）
             StyleNumberField(numMinutes, 10080, 30);
-            numMinutes.Bounds = Rect(64, 76, 84, 34);
+            numMinutes.Bounds = Rect(76, 76, 84, 34);
             _grpSettings.Controls.Add(numMinutes);
 
             _lblMinutes.Text = "分钟后自动执行";
-            _lblMinutes.Bounds = Rect(156, 82, 140, 20);
+            _lblMinutes.Bounds = Rect(168, 82, 140, 20);
             _lblMinutes.Font = _fontSmall;
             _lblMinutes.ForeColor = Theme.TextDim;
             _grpSettings.Controls.Add(_lblMinutes);
 
             StyleNumberField(numHour, 23, 23);
-            numHour.Bounds = Rect(64, 76, 56, 34);
+            numHour.Bounds = Rect(76, 76, 56, 34);
             _grpSettings.Controls.Add(numHour);
 
             _lblColon.Text = ":";
-            _lblColon.Bounds = Rect(124, 78, 12, 30);
+            _lblColon.Bounds = Rect(136, 78, 12, 30);
             _lblColon.Font = _fontBody;
             _lblColon.ForeColor = Theme.TextMain;
             _lblColon.TextAlign = ContentAlignment.MiddleCenter;
             _grpSettings.Controls.Add(_lblColon);
 
             StyleNumberField(numMinute, 59, 0);
-            numMinute.Bounds = Rect(140, 76, 56, 34);
+            numMinute.Bounds = Rect(152, 76, 56, 34);
             _grpSettings.Controls.Add(numMinute);
 
             _lblAt.Text = "到点执行（已过则次日）";
@@ -1171,72 +1277,72 @@ namespace ShutdownTimerApp
             // ---- 操作类型（chip 组）----
             var lblAction = new Label();
             lblAction.Text = "操作";
-            lblAction.Bounds = Rect(16, 128, 40, 20);
+            lblAction.Bounds = Rect(16, 128, 44, 20);
             lblAction.Font = _fontSmall;
             lblAction.ForeColor = Theme.TextDim;
             _grpSettings.Controls.Add(lblAction);
 
             rbShutdown.Text = "关机";
-            rbShutdown.Bounds = Rect(64, 122, 62, 30);
+            rbShutdown.Bounds = Rect(76, 122, 62, 30);
             rbShutdown.Checked = true;
             rbShutdown.Font = _fontBody;
             _grpSettings.Controls.Add(rbShutdown);
 
             rbRestart.Text = "重启";
-            rbRestart.Bounds = Rect(132, 122, 62, 30);
+            rbRestart.Bounds = Rect(144, 122, 62, 30);
             rbRestart.Font = _fontBody;
             _grpSettings.Controls.Add(rbRestart);
 
             rbLogoff.Text = "注销";
-            rbLogoff.Bounds = Rect(200, 122, 62, 30);
+            rbLogoff.Bounds = Rect(212, 122, 62, 30);
             rbLogoff.Font = _fontBody;
             _grpSettings.Controls.Add(rbLogoff);
 
             rbSleep.Text = "睡眠";
-            rbSleep.Bounds = Rect(268, 122, 62, 30);
+            rbSleep.Bounds = Rect(280, 122, 62, 30);
             rbSleep.Font = _fontBody;
             _grpSettings.Controls.Add(rbSleep);
 
             // ---- 重复（chip 组）----
             var lblRepeat = new Label();
             lblRepeat.Text = "重复";
-            lblRepeat.Bounds = Rect(16, 168, 40, 20);
+            lblRepeat.Bounds = Rect(16, 168, 44, 20);
             lblRepeat.Font = _fontSmall;
             lblRepeat.ForeColor = Theme.TextDim;
             _grpSettings.Controls.Add(lblRepeat);
 
             rbRepeatNone.Text = "不重复";
-            rbRepeatNone.Bounds = Rect(64, 162, 76, 30);
+            rbRepeatNone.Bounds = Rect(76, 162, 76, 30);
             rbRepeatNone.Checked = true;
             rbRepeatNone.Font = _fontBody;
             _grpSettings.Controls.Add(rbRepeatNone);
 
             rbRepeatDaily.Text = "每天";
-            rbRepeatDaily.Bounds = Rect(148, 162, 62, 30);
+            rbRepeatDaily.Bounds = Rect(160, 162, 62, 30);
             rbRepeatDaily.Font = _fontBody;
             _grpSettings.Controls.Add(rbRepeatDaily);
 
             rbRepeatWeekly.Text = "每周";
-            rbRepeatWeekly.Bounds = Rect(216, 162, 62, 30);
+            rbRepeatWeekly.Bounds = Rect(228, 162, 62, 30);
             rbRepeatWeekly.Font = _fontBody;
             _grpSettings.Controls.Add(rbRepeatWeekly);
 
             // ---- 星期几（chip 组，仅「指定时间 + 每周重复」时显示）----
             _lblWeekday.Text = "星期";
-            _lblWeekday.Bounds = Rect(16, 208, 40, 20);
+            _lblWeekday.Bounds = Rect(16, 208, 44, 20);
             _lblWeekday.Font = _fontSmall;
             _lblWeekday.ForeColor = Theme.TextDim;
             _grpSettings.Controls.Add(_lblWeekday);
 
             var dayRadios = new[]
             {
-                new { rb = rbDayMon, text = "一", x = 64 },
-                new { rb = rbDayTue, text = "二", x = 112 },
-                new { rb = rbDayWed, text = "三", x = 160 },
-                new { rb = rbDayThu, text = "四", x = 208 },
-                new { rb = rbDayFri, text = "五", x = 256 },
-                new { rb = rbDaySat, text = "六", x = 304 },
-                new { rb = rbDaySun, text = "日", x = 352 },
+                new { rb = rbDayMon, text = "一", x = 76 },
+                new { rb = rbDayTue, text = "二", x = 124 },
+                new { rb = rbDayWed, text = "三", x = 172 },
+                new { rb = rbDayThu, text = "四", x = 220 },
+                new { rb = rbDayFri, text = "五", x = 268 },
+                new { rb = rbDaySat, text = "六", x = 316 },
+                new { rb = rbDaySun, text = "日", x = 364 },
             };
             foreach (var d in dayRadios)
             {
@@ -1333,7 +1439,7 @@ namespace ShutdownTimerApp
             lblStatusMain.UseMnemonic = false;
             lblStatusMain.Bounds = Rect(16, 28, 384, 44);
             lblStatusMain.TextAlign = ContentAlignment.MiddleCenter;
-            lblStatusMain.Font = _fontMono;
+            lblStatusMain.Font = _fontStatus;
             lblStatusMain.ForeColor = Theme.TextDim;
             grp2.Controls.Add(lblStatusMain);
 
@@ -1369,7 +1475,7 @@ namespace ShutdownTimerApp
             }
 
             // 到点处理：非重复的注销/睡眠 → 程序触发一次后清空；
-            // 非重复的关机/重启 → 由系统级 shutdown 计划执行（程序不干预）；
+            // 非重复的关机/重启 → 由一次性计划任务执行（程序不干预，避免系统"注销"误导文案）；
             // 重复计划（daily/weekly）→ 由 Windows 计划任务托管，无需程序干预
             if (target.HasValue && target.Value <= DateTime.Now)
             {
@@ -1423,9 +1529,10 @@ namespace ShutdownTimerApp
             DateTime? target = State.ReadTarget();
             if (!target.HasValue)
             {
+                lblStatusMain.Font = _fontStatus;
                 lblStatusMain.Text = "未安排计划";
                 lblStatusMain.ForeColor = Theme.TextDim;
-                lblStatusSub.Text = "使用上方按钮安排一次定时操作";
+                lblStatusSub.Text = "使用下方按钮安排一次定时操作";
                 lblStatusSub.ForeColor = Theme.TextDim;
                 return;
             }
@@ -1437,7 +1544,7 @@ namespace ShutdownTimerApp
             if (repeat != "none")
             {
                 string time = target.Value.ToString("HH:mm", CultureInfo.InvariantCulture);
-                lblStatusMain.Font = _fontMono;
+                lblStatusMain.Font = _fontStatus;
                 lblStatusMain.Text = (repeat == "weekly" ? GetDayName(State.ReadDayOfWeek()) : "每天") + " " + time;
                 lblStatusMain.ForeColor = Theme.Success;
                 lblStatusSub.Text = actionName + "（" + GetRepeatName(repeat) + "重复，系统计划任务）";
@@ -1454,7 +1561,7 @@ namespace ShutdownTimerApp
                 lblStatusSub.ForeColor = Theme.TextDim;
                 return;
             }
-            lblStatusMain.Font = _fontMono;
+            lblStatusMain.Font = _fontStatus;
             TimeSpan remain = target.Value - DateTime.Now;
             lblStatusMain.Text = string.Format(
                 "剩余 {0:00}:{1:00}:{2:00}",
@@ -1521,19 +1628,18 @@ namespace ShutdownTimerApp
             }
             else if (ShutdownUtil.SupportsDelay(action))
             {
-                // 关机/重启（非重复）：系统级延迟计划，程序退出后仍然生效
+                // 关机/重启（非重复）：创建一次性计划任务，到点立即执行 shutdown /s /t 0，
+                // 程序退出后仍生效。不用 shutdown /t 系统倒计时——Win11 会弹
+                // "即将注销你的登录"固定误导文案（/s 实际是关机不是注销），
+                // 只有计划任务立即执行才能彻底规避系统通知
                 string outText;
-                int code = ShutdownUtil.Run(ShutdownUtil.GetActionArg(action) + " /t " + seconds, out outText);
-                if (code == 1190)
-                {
-                    // 系统已有别的关机计划，先取消再重试
-                    ShutdownUtil.Run("/a", out outText);
-                    code = ShutdownUtil.Run(ShutdownUtil.GetActionArg(action) + " /t " + seconds, out outText);
-                }
+                string time = target.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+                int code = TaskScheduler.CreateOnce(time, action, out outText);
                 if (code != 0)
                 {
-                    MessageBox.Show("设置失败（错误码 " + code + "）：" + outText,
+                    MessageBox.Show("创建计划任务失败（错误码 " + code + "）：\n" + outText,
                         "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    Log.Write("schedule", "创建计划任务失败 code=" + code + " " + outText);
                     return;
                 }
             }
@@ -1568,7 +1674,7 @@ namespace ShutdownTimerApp
             CancelPlan();
         }
 
-        // 取消当前计划：重复计划删系统计划任务，否则取消系统 shutdown 计划。返回是否有计划被取消
+        // 取消当前计划：重复计划删系统计划任务，非重复计划删一次性计划任务。返回是否有计划被取消
         private bool CancelPlan()
         {
             string repeat = State.ReadRepeat();
@@ -1597,18 +1703,19 @@ namespace ShutdownTimerApp
                 return code == 0;
             }
 
-            int c2 = ShutdownUtil.Run("/a", out outText);
+            // 非重复计划：删除一次性计划任务（关机/重启）。注销/睡眠无系统计划，删除会失败 → 提示无计划
+            int c2 = TaskScheduler.DeleteOnce(out outText);
             if (c2 == 0)
             {
                 MessageBox.Show("已取消定时关机。", "定时关机助手",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
-                Log.Write("cancel", "已取消系统关机计划");
+                Log.Write("cancel", "已删除一次性计划任务 " + TaskScheduler.TaskNameOnce);
             }
             else
             {
                 MessageBox.Show("没有检测到待执行的关机计划。", "提示",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
-                Log.Write("cancel", "尝试取消但无系统计划");
+                Log.Write("cancel", "尝试取消但无计划任务");
             }
             State.Clear();
             _localActionFired = true;

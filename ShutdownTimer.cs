@@ -577,6 +577,87 @@ namespace ShutdownTimerApp
         }
     }
 
+    // 圆角可选中按钮（chip）：选中实心高亮、未选中描边，比 radio 更紧凑现代
+    internal class ModernChip : Control
+    {
+        private bool _checked;
+        // 自定义"可选/不可选"状态：不用 Control.Enabled（禁用态会被系统叠加灰色滤镜）
+        private bool _available = true;
+
+        public bool Checked
+        {
+            get { return _checked; }
+            set
+            {
+                if (_checked != value)
+                {
+                    _checked = value;
+                    Invalidate();
+                    EventHandler h = CheckedChanged;
+                    if (h != null) h(this, EventArgs.Empty);
+                }
+            }
+        }
+
+        public bool Available
+        {
+            get { return _available; }
+            set { if (_available != value) { _available = value; Invalidate(); } }
+        }
+
+        public event EventHandler CheckedChanged;
+
+        public ModernChip()
+        {
+            ForeColor = Theme.TextMain;
+            BackColor = Theme.CardBg;
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            if (!_available) return;
+            base.OnClick(e);
+            Checked = true; // chip 单选语义：点击即选中（互斥由外部组管理）
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int radius = (int)(Height * 0.28f);
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+
+            if (Checked)
+            {
+                // 选中态优先：实心高亮（即使不可选也保留清晰的选中视觉）
+                using (var b = new SolidBrush(Theme.Accent))
+                    g.FillPath(b, GraphicsUtil.RoundedRect(rect, radius));
+                TextRenderer.DrawText(g, Text, Font, rect, Theme.WindowBg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+            else if (!_available)
+            {
+                // 不可选且未选中：更暗，无描边
+                using (var b = new SolidBrush(Color.FromArgb(38, 41, 51)))
+                    g.FillPath(b, GraphicsUtil.RoundedRect(rect, radius));
+                TextRenderer.DrawText(g, Text, Font, rect, Color.FromArgb(92, 98, 110),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+            else
+            {
+                using (var b = new SolidBrush(Theme.FieldBg))
+                    g.FillPath(b, GraphicsUtil.RoundedRect(rect, radius));
+                using (var pen = new Pen(Theme.FieldBorder, 1F))
+                    g.DrawPath(pen, GraphicsUtil.RoundedRect(rect, radius));
+                TextRenderer.DrawText(g, Text, Font, rect, Theme.TextDim,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+        }
+    }
+
     // 完全自控的数字输入框：深色样式，无系统 UpDown 箭头，支持键盘上下键/滚轮/范围校验
     internal class ModernNumberBox : TextBox
     {
@@ -732,22 +813,22 @@ namespace ShutdownTimerApp
 
     internal class MainForm : Form
     {
-        private readonly ModernRadioButton rbCountdown = new ModernRadioButton();
-        private readonly ModernRadioButton rbAtTime = new ModernRadioButton();
-        private readonly ModernRadioButton rbShutdown = new ModernRadioButton();
-        private readonly ModernRadioButton rbRestart = new ModernRadioButton();
-        private readonly ModernRadioButton rbLogoff = new ModernRadioButton();
-        private readonly ModernRadioButton rbSleep = new ModernRadioButton();
-        private readonly ModernRadioButton rbRepeatNone = new ModernRadioButton();
-        private readonly ModernRadioButton rbRepeatDaily = new ModernRadioButton();
-        private readonly ModernRadioButton rbRepeatWeekly = new ModernRadioButton();
-        private readonly ModernRadioButton rbDayMon = new ModernRadioButton();
-        private readonly ModernRadioButton rbDayTue = new ModernRadioButton();
-        private readonly ModernRadioButton rbDayWed = new ModernRadioButton();
-        private readonly ModernRadioButton rbDayThu = new ModernRadioButton();
-        private readonly ModernRadioButton rbDayFri = new ModernRadioButton();
-        private readonly ModernRadioButton rbDaySat = new ModernRadioButton();
-        private readonly ModernRadioButton rbDaySun = new ModernRadioButton();
+        private readonly ModernChip rbCountdown = new ModernChip();
+        private readonly ModernChip rbAtTime = new ModernChip();
+        private readonly ModernChip rbShutdown = new ModernChip();
+        private readonly ModernChip rbRestart = new ModernChip();
+        private readonly ModernChip rbLogoff = new ModernChip();
+        private readonly ModernChip rbSleep = new ModernChip();
+        private readonly ModernChip rbRepeatNone = new ModernChip();
+        private readonly ModernChip rbRepeatDaily = new ModernChip();
+        private readonly ModernChip rbRepeatWeekly = new ModernChip();
+        private readonly ModernChip rbDayMon = new ModernChip();
+        private readonly ModernChip rbDayTue = new ModernChip();
+        private readonly ModernChip rbDayWed = new ModernChip();
+        private readonly ModernChip rbDayThu = new ModernChip();
+        private readonly ModernChip rbDayFri = new ModernChip();
+        private readonly ModernChip rbDaySat = new ModernChip();
+        private readonly ModernChip rbDaySun = new ModernChip();
         private readonly ModernNumberBox numMinutes = new ModernNumberBox();
         private readonly ModernNumberBox numHour = new ModernNumberBox();
         private readonly ModernNumberBox numMinute = new ModernNumberBox();
@@ -771,6 +852,13 @@ namespace ShutdownTimerApp
         // 高 DPI 缩放（OnLoad 中初始化，窗口定位后才能拿到真实 DPI）
         private float _scale = 1F;
         private Font _fontTitle, _fontSubtitle, _fontBody, _fontSmall, _fontButton, _fontMono;
+
+        // 动态布局：设置卡 + 时间输入/星期标签引用（UpdateModeEnabled 切换可见性与卡片高度）
+        private RoundedPanel _grpSettings;
+        private readonly Label _lblMinutes = new Label();
+        private readonly Label _lblColon = new Label();
+        private readonly Label _lblAt = new Label();
+        private readonly Label _lblWeekday = new Label();
 
         public MainForm()
         {
@@ -809,7 +897,7 @@ namespace ShutdownTimerApp
             _fontButton = new Font("Microsoft YaHei UI", Theme.ButtonSize * _scale, FontStyle.Bold);
             _fontMono = new Font("Consolas", Theme.MonoSize * _scale, FontStyle.Bold);
 
-            ClientSize = new Size((int)(460 * _scale), (int)(526 * _scale));
+            ClientSize = new Size((int)(460 * _scale), (int)(502 * _scale));
 
             BuildUi();
 
@@ -921,22 +1009,37 @@ namespace ShutdownTimerApp
 
         private void UpdateModeEnabled()
         {
-            numMinutes.Enabled = rbCountdown.Checked;
-            numHour.Enabled = rbAtTime.Checked;
-            numMinute.Enabled = rbAtTime.Checked;
+            bool countdown = rbCountdown.Checked;
+            // 时间输入区按模式切换可见性（倒计时→分钟框；指定时间→时:分框）
+            numMinutes.Visible = countdown;
+            _lblMinutes.Visible = countdown;
+            numHour.Visible = !countdown;
+            _lblColon.Visible = !countdown;
+            numMinute.Visible = !countdown;
+            _lblAt.Visible = !countdown;
+
             // 重复计划只在指定时间模式下可用
-            rbRepeatNone.Available = rbAtTime.Checked;
-            rbRepeatDaily.Available = rbAtTime.Checked;
-            rbRepeatWeekly.Available = rbAtTime.Checked;
-            // 星期几仅在「指定时间 + 每周重复」时可用
-            bool weekly = rbAtTime.Checked && rbRepeatWeekly.Checked;
-            rbDayMon.Available = weekly;
-            rbDayTue.Available = weekly;
-            rbDayWed.Available = weekly;
-            rbDayThu.Available = weekly;
-            rbDayFri.Available = weekly;
-            rbDaySat.Available = weekly;
-            rbDaySun.Available = weekly;
+            rbRepeatNone.Available = !countdown;
+            rbRepeatDaily.Available = !countdown;
+            rbRepeatWeekly.Available = !countdown;
+
+            // 星期几仅在「指定时间 + 每周重复」时显示
+            bool weekly = !countdown && rbRepeatWeekly.Checked;
+            _lblWeekday.Visible = weekly;
+            rbDayMon.Visible = weekly;
+            rbDayTue.Visible = weekly;
+            rbDayWed.Visible = weekly;
+            rbDayThu.Visible = weekly;
+            rbDayFri.Visible = weekly;
+            rbDaySat.Visible = weekly;
+            rbDaySun.Visible = weekly;
+
+            // 设置卡高度 + 按钮位置随星期显隐调整（窗口高度固定，底部留白）
+            int cardH = weekly ? 236 : 196;
+            _grpSettings.Bounds = Rect(22, 192, 416, cardH);
+            int btnY = 192 + cardH + 12;
+            btnApply.Bounds = Rect(22, btnY, 270, 42);
+            btnCancel.Bounds = Rect(308, btnY, 130, 42);
         }
 
         private string GetSelectedDayOfWeek()
@@ -1003,148 +1106,146 @@ namespace ShutdownTimerApp
             lblSubtitle.ForeColor = Theme.TextDim;
             Controls.Add(lblSubtitle);
 
-            // ---- 卡片一：关机方式 ----
-            var grp = new RoundedPanel();
-            grp.Bounds = Rect(22, 88, 416, 230);
+            // ---- 卡片一：设置 ----
+            _grpSettings = new RoundedPanel();
+            _grpSettings.Bounds = Rect(22, 192, 416, 196);
 
             var lblMode = new Label();
-            lblMode.Text = "关机方式";
+            lblMode.Text = "设置";
             lblMode.Bounds = Rect(16, 10, 100, 16);
             lblMode.Font = _fontSmall;
             lblMode.ForeColor = Theme.TextDim;
-            grp.Controls.Add(lblMode);
+            _grpSettings.Controls.Add(lblMode);
 
-            rbCountdown.Text = "倒计时关机";
-            rbCountdown.Bounds = Rect(16, 34, 120, 26);
+            // 时间模式（分段 chip：倒计时 / 指定时间）
+            var lblTime = new Label();
+            lblTime.Text = "时间";
+            lblTime.Bounds = Rect(16, 40, 40, 20);
+            lblTime.Font = _fontSmall;
+            lblTime.ForeColor = Theme.TextDim;
+            _grpSettings.Controls.Add(lblTime);
+
+            rbCountdown.Text = "倒计时";
+            rbCountdown.Bounds = Rect(64, 34, 84, 30);
             rbCountdown.Checked = true;
             rbCountdown.Font = _fontBody;
-            grp.Controls.Add(rbCountdown);
+            _grpSettings.Controls.Add(rbCountdown);
 
-            StyleNumberField(numMinutes, 10080, 30);
-            numMinutes.Bounds = Rect(144, 36, 70, 26);
-            grp.Controls.Add(numMinutes);
-
-            var lblMinutes = new Label();
-            lblMinutes.Text = "分钟后自动关机";
-            lblMinutes.Bounds = Rect(220, 40, 130, 20);
-            lblMinutes.Font = _fontSmall;
-            lblMinutes.ForeColor = Theme.TextDim;
-            grp.Controls.Add(lblMinutes);
-
-            rbAtTime.Text = "指定时间关机";
-            rbAtTime.Bounds = Rect(16, 70, 130, 26);
+            rbAtTime.Text = "指定时间";
+            rbAtTime.Bounds = Rect(156, 34, 96, 30);
             rbAtTime.Font = _fontBody;
-            grp.Controls.Add(rbAtTime);
+            _grpSettings.Controls.Add(rbAtTime);
+
+            // 时间输入区（倒计时：分钟框；指定时间：时:分框；按模式切换可见性）
+            StyleNumberField(numMinutes, 10080, 30);
+            numMinutes.Bounds = Rect(64, 76, 84, 34);
+            _grpSettings.Controls.Add(numMinutes);
+
+            _lblMinutes.Text = "分钟后自动执行";
+            _lblMinutes.Bounds = Rect(156, 82, 140, 20);
+            _lblMinutes.Font = _fontSmall;
+            _lblMinutes.ForeColor = Theme.TextDim;
+            _grpSettings.Controls.Add(_lblMinutes);
 
             StyleNumberField(numHour, 23, 23);
-            numHour.Bounds = Rect(144, 72, 56, 26);
-            grp.Controls.Add(numHour);
+            numHour.Bounds = Rect(64, 76, 56, 34);
+            _grpSettings.Controls.Add(numHour);
 
-            var lblColon = new Label();
-            lblColon.Text = ":";
-            lblColon.Bounds = Rect(202, 74, 12, 20);
-            lblColon.Font = _fontBody;
-            lblColon.ForeColor = Theme.TextMain;
-            lblColon.TextAlign = ContentAlignment.MiddleCenter;
-            grp.Controls.Add(lblColon);
+            _lblColon.Text = ":";
+            _lblColon.Bounds = Rect(124, 78, 12, 30);
+            _lblColon.Font = _fontBody;
+            _lblColon.ForeColor = Theme.TextMain;
+            _lblColon.TextAlign = ContentAlignment.MiddleCenter;
+            _grpSettings.Controls.Add(_lblColon);
 
             StyleNumberField(numMinute, 59, 0);
-            numMinute.Bounds = Rect(216, 72, 56, 26);
-            grp.Controls.Add(numMinute);
+            numMinute.Bounds = Rect(140, 76, 56, 34);
+            _grpSettings.Controls.Add(numMinute);
 
-            var lblAt = new Label();
-            lblAt.Text = "到点关机（已过则次日）";
-            lblAt.Bounds = Rect(280, 76, 130, 20);
-            lblAt.Font = _fontSmall;
-            lblAt.ForeColor = Theme.TextDim;
-            grp.Controls.Add(lblAt);
+            _lblAt.Text = "到点执行（已过则次日）";
+            _lblAt.Bounds = Rect(204, 82, 170, 20);
+            _lblAt.Font = _fontSmall;
+            _lblAt.ForeColor = Theme.TextDim;
+            _grpSettings.Controls.Add(_lblAt);
 
-            // ---- 操作类型行 ----
+            // ---- 操作类型（chip 组）----
             var lblAction = new Label();
-            lblAction.Text = "操作类型";
-            lblAction.Bounds = Rect(16, 114, 60, 16);
+            lblAction.Text = "操作";
+            lblAction.Bounds = Rect(16, 128, 40, 20);
             lblAction.Font = _fontSmall;
             lblAction.ForeColor = Theme.TextDim;
-            grp.Controls.Add(lblAction);
+            _grpSettings.Controls.Add(lblAction);
 
             rbShutdown.Text = "关机";
-            rbShutdown.Bounds = Rect(80, 110, 66, 26);
+            rbShutdown.Bounds = Rect(64, 122, 62, 30);
             rbShutdown.Checked = true;
             rbShutdown.Font = _fontBody;
-            grp.Controls.Add(rbShutdown);
+            _grpSettings.Controls.Add(rbShutdown);
 
             rbRestart.Text = "重启";
-            rbRestart.Bounds = Rect(152, 110, 66, 26);
+            rbRestart.Bounds = Rect(132, 122, 62, 30);
             rbRestart.Font = _fontBody;
-            grp.Controls.Add(rbRestart);
+            _grpSettings.Controls.Add(rbRestart);
 
             rbLogoff.Text = "注销";
-            rbLogoff.Bounds = Rect(224, 110, 66, 26);
+            rbLogoff.Bounds = Rect(200, 122, 62, 30);
             rbLogoff.Font = _fontBody;
-            grp.Controls.Add(rbLogoff);
+            _grpSettings.Controls.Add(rbLogoff);
 
             rbSleep.Text = "睡眠";
-            rbSleep.Bounds = Rect(296, 110, 66, 26);
+            rbSleep.Bounds = Rect(268, 122, 62, 30);
             rbSleep.Font = _fontBody;
-            grp.Controls.Add(rbSleep);
+            _grpSettings.Controls.Add(rbSleep);
 
-            // ---- 重复计划行 ----
+            // ---- 重复（chip 组）----
             var lblRepeat = new Label();
             lblRepeat.Text = "重复";
-            lblRepeat.Bounds = Rect(16, 154, 60, 16);
+            lblRepeat.Bounds = Rect(16, 168, 40, 20);
             lblRepeat.Font = _fontSmall;
             lblRepeat.ForeColor = Theme.TextDim;
-            grp.Controls.Add(lblRepeat);
+            _grpSettings.Controls.Add(lblRepeat);
 
             rbRepeatNone.Text = "不重复";
-            rbRepeatNone.Bounds = Rect(80, 150, 70, 26);
+            rbRepeatNone.Bounds = Rect(64, 162, 76, 30);
             rbRepeatNone.Checked = true;
             rbRepeatNone.Font = _fontBody;
-            grp.Controls.Add(rbRepeatNone);
+            _grpSettings.Controls.Add(rbRepeatNone);
 
             rbRepeatDaily.Text = "每天";
-            rbRepeatDaily.Bounds = Rect(160, 150, 66, 26);
+            rbRepeatDaily.Bounds = Rect(148, 162, 62, 30);
             rbRepeatDaily.Font = _fontBody;
-            grp.Controls.Add(rbRepeatDaily);
+            _grpSettings.Controls.Add(rbRepeatDaily);
 
             rbRepeatWeekly.Text = "每周";
-            rbRepeatWeekly.Bounds = Rect(240, 150, 66, 26);
+            rbRepeatWeekly.Bounds = Rect(216, 162, 62, 30);
             rbRepeatWeekly.Font = _fontBody;
-            grp.Controls.Add(rbRepeatWeekly);
+            _grpSettings.Controls.Add(rbRepeatWeekly);
 
-            // ---- 星期几行（仅每周重复时可用）----
-            var lblWeekday = new Label();
-            lblWeekday.Text = "星期";
-            lblWeekday.Bounds = Rect(16, 194, 60, 16);
-            lblWeekday.Font = _fontSmall;
-            lblWeekday.ForeColor = Theme.TextDim;
-            grp.Controls.Add(lblWeekday);
+            // ---- 星期几（chip 组，仅「指定时间 + 每周重复」时显示）----
+            _lblWeekday.Text = "星期";
+            _lblWeekday.Bounds = Rect(16, 208, 40, 20);
+            _lblWeekday.Font = _fontSmall;
+            _lblWeekday.ForeColor = Theme.TextDim;
+            _grpSettings.Controls.Add(_lblWeekday);
 
             var dayRadios = new[]
             {
-                new { rb = rbDayMon, text = "周一", x = 80 },
-                new { rb = rbDayTue, text = "周二", x = 124 },
-                new { rb = rbDayWed, text = "周三", x = 168 },
-                new { rb = rbDayThu, text = "周四", x = 212 },
-                new { rb = rbDayFri, text = "周五", x = 256 },
-                new { rb = rbDaySat, text = "周六", x = 300 },
-                new { rb = rbDaySun, text = "周日", x = 344 },
+                new { rb = rbDayMon, text = "一", x = 64 },
+                new { rb = rbDayTue, text = "二", x = 112 },
+                new { rb = rbDayWed, text = "三", x = 160 },
+                new { rb = rbDayThu, text = "四", x = 208 },
+                new { rb = rbDayFri, text = "五", x = 256 },
+                new { rb = rbDaySat, text = "六", x = 304 },
+                new { rb = rbDaySun, text = "日", x = 352 },
             };
             foreach (var d in dayRadios)
             {
                 d.rb.Text = d.text;
-                d.rb.Bounds = Rect(d.x, 190, 42, 26);
+                d.rb.Bounds = Rect(d.x, 202, 42, 30);
                 d.rb.Font = _fontSmall;
-                grp.Controls.Add(d.rb);
+                _grpSettings.Controls.Add(d.rb);
             }
             rbDayMon.Checked = true;
-
-            // 重复计划仅在指定时间模式下可用（倒计时结束后的重复没有意义）
-            rbRepeatDaily.Available = false;
-            rbRepeatWeekly.Available = false;
-            // 星期几仅在每周重复时可用
-            foreach (var d in dayRadios)
-                d.rb.Available = false;
 
             // 关机方式互斥（单选组）
             rbCountdown.CheckedChanged += (s, e) =>
@@ -1199,27 +1300,27 @@ namespace ShutdownTimerApp
                 };
             }
 
-            Controls.Add(grp);
+            Controls.Add(_grpSettings);
 
             // ---- 按钮行 ----
             btnApply.Text = "安排关机";
-            btnApply.Bounds = Rect(22, 330, 200, 42);
+            btnApply.Bounds = Rect(22, 440, 270, 42);
             btnApply.Font = _fontButton;
             btnApply.Click += BtnApply_Click;
             AcceptButton = btnApply;
 
             btnCancel.Text = "取消关机";
             btnCancel.IsPrimary = false;
-            btnCancel.Bounds = Rect(238, 330, 200, 42);
+            btnCancel.Bounds = Rect(308, 440, 130, 42);
             btnCancel.Font = _fontButton;
             btnCancel.Click += BtnCancel_Click;
 
             Controls.Add(btnApply);
             Controls.Add(btnCancel);
 
-            // ---- 卡片二：当前计划 ----
+            // ---- 卡片二：当前计划（提前到设置上方：状态优先）----
             var grp2 = new RoundedPanel();
-            grp2.Bounds = Rect(22, 384, 416, 128);
+            grp2.Bounds = Rect(22, 84, 416, 96);
 
             var lblPlan = new Label();
             lblPlan.Text = "当前计划";
@@ -1230,7 +1331,7 @@ namespace ShutdownTimerApp
 
             lblStatusMain.AutoSize = false;
             lblStatusMain.UseMnemonic = false;
-            lblStatusMain.Bounds = Rect(16, 32, 384, 54);
+            lblStatusMain.Bounds = Rect(16, 28, 384, 44);
             lblStatusMain.TextAlign = ContentAlignment.MiddleCenter;
             lblStatusMain.Font = _fontMono;
             lblStatusMain.ForeColor = Theme.TextDim;
@@ -1238,7 +1339,7 @@ namespace ShutdownTimerApp
 
             lblStatusSub.AutoSize = false;
             lblStatusSub.UseMnemonic = false;
-            lblStatusSub.Bounds = Rect(16, 92, 384, 24);
+            lblStatusSub.Bounds = Rect(16, 72, 384, 20);
             lblStatusSub.TextAlign = ContentAlignment.MiddleCenter;
             lblStatusSub.Font = _fontSmall;
             lblStatusSub.ForeColor = Theme.TextDim;

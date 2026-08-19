@@ -8,6 +8,12 @@
 # Backup
 *.bak
 
+# Shortcuts
+*.lnk
+
+# Temp verification artifacts
+verify_*.png
+
 # IDE
 .vs/
 *.user

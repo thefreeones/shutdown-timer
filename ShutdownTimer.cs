@@ -95,11 +95,12 @@ namespace ShutdownTimerApp
         public static readonly string StateFile = System.IO.Path.Combine(Dir, "state.txt");
         private const string TimeFormat = "yyyy-MM-dd HH:mm:ss";
 
-        // state 文件 v3 格式：
-        //   第一行 目标时间 yyyy-MM-dd HH:mm:ss
+        // state 文件 v4 格式：
+        //   第一行 目标时间 yyyy-MM-dd HH:mm:ss（一次性=具体时刻；重复=首次执行时刻）
         //   第二行 操作类型（shutdown/restart/logoff/sleep）
-        //   第三行 重复（none/daily/weekly，可选）
-        // 旧版单行/两行格式仍可读取（默认 shutdown + none）
+        //   第三行 重复（none/daily/weekly）
+        //   第四行 星期几（MON/TUE/.../SUN，仅 weekly 有意义，其余为 "-"）
+        // 旧版单行/两行/三行格式仍可读取（默认 shutdown + none）
         public static DateTime? ReadTarget()
         {
             try
@@ -150,14 +151,30 @@ namespace ShutdownTimerApp
             catch { return "none"; }
         }
 
-        public static void SaveTarget(DateTime target, string action, string repeat)
+        public static string ReadDayOfWeek()
+        {
+            try
+            {
+                if (!File.Exists(StateFile)) return "MON";
+                string[] lines = File.ReadAllLines(StateFile);
+                if (lines.Length < 4) return "MON";
+                string d = lines[3].Trim();
+                string[] valid = { "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN" };
+                foreach (string v in valid)
+                    if (d == v) return d;
+                return "MON";
+            }
+            catch { return "MON"; }
+        }
+
+        public static void SaveTarget(DateTime target, string action, string repeat, string dayOfWeek)
         {
             try
             {
                 Directory.CreateDirectory(Dir);
                 File.WriteAllText(StateFile,
                     target.ToString(TimeFormat, CultureInfo.InvariantCulture) + "\r\n"
-                    + action + "\r\n" + repeat);
+                    + action + "\r\n" + repeat + "\r\n" + dayOfWeek);
             }
             catch { }
         }
@@ -224,12 +241,30 @@ namespace ShutdownTimerApp
             return action != "logoff" && action != "sleep";
         }
 
+        // 生成完整 shutdown 命令（计划任务到点触发用，立即执行）
+        public static string GetActionCommand(string action)
+        {
+            switch (action)
+            {
+                case "restart": return "shutdown /r /t 0";
+                case "logoff": return "shutdown /l";
+                case "sleep": return "shutdown /h";
+                default: return "shutdown /s /t 0";
+            }
+        }
+
         public static int Run(string args, out string output)
+        {
+            return RunExe("shutdown.exe", args, out output);
+        }
+
+        // 通用进程调用：执行指定 exe + 参数，返回退出码
+        public static int RunExe(string exePath, string args, out string output)
         {
             output = "";
             try
             {
-                var psi = new ProcessStartInfo("shutdown.exe", args)
+                var psi = new ProcessStartInfo(exePath, args)
                 {
                     UseShellExecute = false,
                     CreateNoWindow = true,
@@ -250,6 +285,63 @@ namespace ShutdownTimerApp
                 output = ex.Message;
                 return -1;
             }
+        }
+    }
+
+    // ==================== Windows 计划任务（重复计划用） ====================
+
+    // 重复计划通过 schtasks 创建系统级计划任务，关机重启后照常执行，不依赖程序运行
+    internal static class TaskScheduler
+    {
+        public const string TaskName = "ShutdownTimer";
+        private static readonly string Schtasks = "schtasks.exe";
+
+        // 星期几 → schtasks /d 参数（周一到周日）
+        public static string ToSchtasksDay(string dayOfWeek)
+        {
+            switch (dayOfWeek)
+            {
+                case "MON": return "MON";
+                case "TUE": return "TUE";
+                case "WED": return "WED";
+                case "THU": return "THU";
+                case "FRI": return "FRI";
+                case "SAT": return "SAT";
+                case "SUN": return "SUN";
+                default: return "MON";
+            }
+        }
+
+        // 创建每天 HH:mm 执行的任务
+        public static int CreateDaily(string time, string action, out string output)
+        {
+            string tr = "\"" + ShutdownUtil.GetActionCommand(action) + "\"";
+            string args = "/create /tn " + TaskName + " /tr " + tr
+                + " /sc daily /st " + time + " /f";
+            return ShutdownUtil.RunExe(Schtasks, args, out output);
+        }
+
+        // 创建每周指定星期几 HH:mm 执行的任务
+        public static int CreateWeekly(string dayOfWeek, string time, string action, out string output)
+        {
+            string tr = "\"" + ShutdownUtil.GetActionCommand(action) + "\"";
+            string args = "/create /tn " + TaskName + " /tr " + tr
+                + " /sc weekly /d " + ToSchtasksDay(dayOfWeek) + " /st " + time + " /f";
+            return ShutdownUtil.RunExe(Schtasks, args, out output);
+        }
+
+        // 删除任务
+        public static int Delete(out string output)
+        {
+            return ShutdownUtil.RunExe(Schtasks, "/delete /tn " + TaskName + " /f", out output);
+        }
+
+        // 任务是否存在（query 退出码 0 = 存在）
+        public static bool Exists()
+        {
+            string output;
+            int code = ShutdownUtil.RunExe(Schtasks, "/query /tn " + TaskName, out output);
+            return code == 0;
         }
     }
 
@@ -395,6 +487,9 @@ namespace ShutdownTimerApp
     internal class ModernRadioButton : Control
     {
         private bool _checked;
+        // 自定义"可选/不可选"状态：不用 Control.Enabled，因为禁用态会被系统叠加灰色滤镜
+        // （约 35% 变暗），导致未选中的灰字几乎不可见
+        private bool _available = true;
 
         public bool Checked
         {
@@ -411,6 +506,12 @@ namespace ShutdownTimerApp
             }
         }
 
+        public bool Available
+        {
+            get { return _available; }
+            set { if (_available != value) { _available = value; Invalidate(); } }
+        }
+
         public event EventHandler CheckedChanged;
 
         public ModernRadioButton()
@@ -425,6 +526,7 @@ namespace ShutdownTimerApp
 
         protected override void OnClick(EventArgs e)
         {
+            if (!_available) return; // 不可选状态不响应点击
             base.OnClick(e);
             Checked = !Checked;
         }
@@ -439,8 +541,28 @@ namespace ShutdownTimerApp
             if (d < 12) d = 12;
             int cy = Height / 2;
             var circle = new Rectangle(2, cy - d / 2, d, d);
-            Color ring = Checked ? Theme.Accent : Theme.TextDim;
-            using (var pen = new Pen(ring, 2F))
+
+            Color textColor;
+            Color ringColor;
+            if (Checked)
+            {
+                // 选中态优先：即使不可选也保留清晰的选中视觉（蓝圈 + 白字）
+                textColor = Theme.TextMain;
+                ringColor = Theme.Accent;
+            }
+            else if (!_available)
+            {
+                // 不可选且未选中：更暗但仍有区分度
+                textColor = Color.FromArgb(92, 98, 110);
+                ringColor = Color.FromArgb(72, 78, 90);
+            }
+            else
+            {
+                textColor = Theme.TextDim;
+                ringColor = Theme.TextDim;
+            }
+
+            using (var pen = new Pen(ringColor, 2F))
                 g.DrawEllipse(pen, circle);
             if (Checked)
             {
@@ -450,7 +572,7 @@ namespace ShutdownTimerApp
 
             int gap = (int)(Height * 0.2f);
             var textRect = new Rectangle(circle.Right + gap, 0, Width - circle.Right - gap, Height);
-            TextRenderer.DrawText(g, Text, Font, textRect, Checked ? Theme.TextMain : Theme.TextDim,
+            TextRenderer.DrawText(g, Text, Font, textRect, textColor,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
         }
     }
@@ -619,6 +741,13 @@ namespace ShutdownTimerApp
         private readonly ModernRadioButton rbRepeatNone = new ModernRadioButton();
         private readonly ModernRadioButton rbRepeatDaily = new ModernRadioButton();
         private readonly ModernRadioButton rbRepeatWeekly = new ModernRadioButton();
+        private readonly ModernRadioButton rbDayMon = new ModernRadioButton();
+        private readonly ModernRadioButton rbDayTue = new ModernRadioButton();
+        private readonly ModernRadioButton rbDayWed = new ModernRadioButton();
+        private readonly ModernRadioButton rbDayThu = new ModernRadioButton();
+        private readonly ModernRadioButton rbDayFri = new ModernRadioButton();
+        private readonly ModernRadioButton rbDaySat = new ModernRadioButton();
+        private readonly ModernRadioButton rbDaySun = new ModernRadioButton();
         private readonly ModernNumberBox numMinutes = new ModernNumberBox();
         private readonly ModernNumberBox numHour = new ModernNumberBox();
         private readonly ModernNumberBox numMinute = new ModernNumberBox();
@@ -680,7 +809,7 @@ namespace ShutdownTimerApp
             _fontButton = new Font("Microsoft YaHei UI", Theme.ButtonSize * _scale, FontStyle.Bold);
             _fontMono = new Font("Consolas", Theme.MonoSize * _scale, FontStyle.Bold);
 
-            ClientSize = new Size((int)(460 * _scale), (int)(486 * _scale));
+            ClientSize = new Size((int)(460 * _scale), (int)(526 * _scale));
 
             BuildUi();
 
@@ -796,9 +925,43 @@ namespace ShutdownTimerApp
             numHour.Enabled = rbAtTime.Checked;
             numMinute.Enabled = rbAtTime.Checked;
             // 重复计划只在指定时间模式下可用
-            rbRepeatNone.Enabled = rbAtTime.Checked;
-            rbRepeatDaily.Enabled = rbAtTime.Checked;
-            rbRepeatWeekly.Enabled = rbAtTime.Checked;
+            rbRepeatNone.Available = rbAtTime.Checked;
+            rbRepeatDaily.Available = rbAtTime.Checked;
+            rbRepeatWeekly.Available = rbAtTime.Checked;
+            // 星期几仅在「指定时间 + 每周重复」时可用
+            bool weekly = rbAtTime.Checked && rbRepeatWeekly.Checked;
+            rbDayMon.Available = weekly;
+            rbDayTue.Available = weekly;
+            rbDayWed.Available = weekly;
+            rbDayThu.Available = weekly;
+            rbDayFri.Available = weekly;
+            rbDaySat.Available = weekly;
+            rbDaySun.Available = weekly;
+        }
+
+        private string GetSelectedDayOfWeek()
+        {
+            if (rbDayTue.Checked) return "TUE";
+            if (rbDayWed.Checked) return "WED";
+            if (rbDayThu.Checked) return "THU";
+            if (rbDayFri.Checked) return "FRI";
+            if (rbDaySat.Checked) return "SAT";
+            if (rbDaySun.Checked) return "SUN";
+            return "MON";
+        }
+
+        private static string GetDayName(string dayOfWeek)
+        {
+            switch (dayOfWeek)
+            {
+                case "TUE": return "周二";
+                case "WED": return "周三";
+                case "THU": return "周四";
+                case "FRI": return "周五";
+                case "SAT": return "周六";
+                case "SUN": return "周日";
+                default: return "周一";
+            }
         }
 
         private string GetSelectedAction()
@@ -823,13 +986,6 @@ namespace ShutdownTimerApp
             return "不重复";
         }
 
-        // 重复计划的间隔（天）
-        private static int GetRepeatDays(string repeat)
-        {
-            if (repeat == "weekly") return 7;
-            return 1; // daily 或未知都按 1 天
-        }
-
         private void BuildUi()
         {
             // ---- 标题区 ----
@@ -849,7 +1005,7 @@ namespace ShutdownTimerApp
 
             // ---- 卡片一：关机方式 ----
             var grp = new RoundedPanel();
-            grp.Bounds = Rect(22, 88, 416, 190);
+            grp.Bounds = Rect(22, 88, 416, 230);
 
             var lblMode = new Label();
             lblMode.Text = "关机方式";
@@ -956,9 +1112,39 @@ namespace ShutdownTimerApp
             rbRepeatWeekly.Font = _fontBody;
             grp.Controls.Add(rbRepeatWeekly);
 
+            // ---- 星期几行（仅每周重复时可用）----
+            var lblWeekday = new Label();
+            lblWeekday.Text = "星期";
+            lblWeekday.Bounds = Rect(16, 194, 60, 16);
+            lblWeekday.Font = _fontSmall;
+            lblWeekday.ForeColor = Theme.TextDim;
+            grp.Controls.Add(lblWeekday);
+
+            var dayRadios = new[]
+            {
+                new { rb = rbDayMon, text = "周一", x = 80 },
+                new { rb = rbDayTue, text = "周二", x = 124 },
+                new { rb = rbDayWed, text = "周三", x = 168 },
+                new { rb = rbDayThu, text = "周四", x = 212 },
+                new { rb = rbDayFri, text = "周五", x = 256 },
+                new { rb = rbDaySat, text = "周六", x = 300 },
+                new { rb = rbDaySun, text = "周日", x = 344 },
+            };
+            foreach (var d in dayRadios)
+            {
+                d.rb.Text = d.text;
+                d.rb.Bounds = Rect(d.x, 190, 42, 26);
+                d.rb.Font = _fontSmall;
+                grp.Controls.Add(d.rb);
+            }
+            rbDayMon.Checked = true;
+
             // 重复计划仅在指定时间模式下可用（倒计时结束后的重复没有意义）
-            rbRepeatDaily.Enabled = false;
-            rbRepeatWeekly.Enabled = false;
+            rbRepeatDaily.Available = false;
+            rbRepeatWeekly.Available = false;
+            // 星期几仅在每周重复时可用
+            foreach (var d in dayRadios)
+                d.rb.Available = false;
 
             // 关机方式互斥（单选组）
             rbCountdown.CheckedChanged += (s, e) =>
@@ -986,7 +1172,7 @@ namespace ShutdownTimerApp
                 };
             }
 
-            // 重复计划互斥（单选组）
+            // 重复计划互斥（单选组），切换时更新星期几的可用状态
             var repeatGroup = new[] { rbRepeatNone, rbRepeatDaily, rbRepeatWeekly };
             foreach (var rb in repeatGroup)
             {
@@ -996,6 +1182,20 @@ namespace ShutdownTimerApp
                     if (self.Checked)
                         foreach (var other in repeatGroup)
                             if (other != self) other.Checked = false;
+                    UpdateModeEnabled();
+                };
+            }
+
+            // 星期几互斥（单选组）
+            var dayGroup = new[] { rbDayMon, rbDayTue, rbDayWed, rbDayThu, rbDayFri, rbDaySat, rbDaySun };
+            foreach (var rb in dayGroup)
+            {
+                var self = rb;
+                self.CheckedChanged += (s, e) =>
+                {
+                    if (self.Checked)
+                        foreach (var other in dayGroup)
+                            if (other != self) other.Checked = false;
                 };
             }
 
@@ -1003,14 +1203,14 @@ namespace ShutdownTimerApp
 
             // ---- 按钮行 ----
             btnApply.Text = "安排关机";
-            btnApply.Bounds = Rect(22, 290, 200, 42);
+            btnApply.Bounds = Rect(22, 330, 200, 42);
             btnApply.Font = _fontButton;
             btnApply.Click += BtnApply_Click;
             AcceptButton = btnApply;
 
             btnCancel.Text = "取消关机";
             btnCancel.IsPrimary = false;
-            btnCancel.Bounds = Rect(238, 290, 200, 42);
+            btnCancel.Bounds = Rect(238, 330, 200, 42);
             btnCancel.Font = _fontButton;
             btnCancel.Click += BtnCancel_Click;
 
@@ -1019,7 +1219,7 @@ namespace ShutdownTimerApp
 
             // ---- 卡片二：当前计划 ----
             var grp2 = new RoundedPanel();
-            grp2.Bounds = Rect(22, 344, 416, 128);
+            grp2.Bounds = Rect(22, 384, 416, 128);
 
             var lblPlan = new Label();
             lblPlan.Text = "当前计划";
@@ -1067,34 +1267,17 @@ namespace ShutdownTimerApp
                 }
             }
 
-            // 到点处理：重复计划 → 程序触发执行并安排下一次；
-            // 非重复的注销/睡眠 → 程序触发一次后清空；
-            // 非重复的关机/重启 → 由系统级 shutdown 计划执行（程序不干预）
+            // 到点处理：非重复的注销/睡眠 → 程序触发一次后清空；
+            // 非重复的关机/重启 → 由系统级 shutdown 计划执行（程序不干预）；
+            // 重复计划（daily/weekly）→ 由 Windows 计划任务托管，无需程序干预
             if (target.HasValue && target.Value <= DateTime.Now)
             {
                 string action = State.ReadAction();
-                string repeat = State.ReadRepeat();
 
-                if (repeat != "none")
+                if (!_localActionFired && !ShutdownUtil.SupportsDelay(action))
                 {
-                    // 重复计划：执行当前动作，然后安排下一次
-                    if (!_localActionFired)
-                    {
-                        _localActionFired = true;
-                        string outText;
-                        string actionName = ShutdownUtil.GetActionName(action);
-                        ShutdownUtil.Run(ShutdownUtil.GetActionArg(action), out outText);
-                        DateTime next = target.Value.AddDays(GetRepeatDays(repeat));
-                        State.SaveTarget(next, action, repeat);
-                        Log.Write("executed", actionName + "（" + GetRepeatName(repeat) + "重复），已安排下次 "
-                            + next.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
-                        _localActionFired = false;
-                        _reminderShown = false;
-                    }
-                }
-                else if (!_localActionFired && !ShutdownUtil.SupportsDelay(action))
-                {
-                    // 注销/睡眠（非重复）：程序触发一次后清空
+                    // 注销/睡眠（非重复）：程序触发一次后清空。
+                    // 重复计划（daily/weekly）已由 Windows 计划任务托管，无需程序干预。
                     _localActionFired = true;
                     string outText;
                     string actionName = ShutdownUtil.GetActionName(action);
@@ -1116,6 +1299,14 @@ namespace ShutdownTimerApp
                 return;
             }
             string actionName = ShutdownUtil.GetActionName(State.ReadAction());
+            string repeat = State.ReadRepeat();
+            if (repeat != "none")
+            {
+                string time = target.Value.ToString("HH:mm", CultureInfo.InvariantCulture);
+                _trayIcon.Text = "定时关机助手 - "
+                    + (repeat == "weekly" ? GetDayName(State.ReadDayOfWeek()) : "每天") + " " + time + " " + actionName;
+                return;
+            }
             if (target.Value <= DateTime.Now)
             {
                 _trayIcon.Text = "定时关机助手 - " + actionName + "即将执行";
@@ -1124,9 +1315,6 @@ namespace ShutdownTimerApp
             TimeSpan remain = target.Value - DateTime.Now;
             _trayIcon.Text = string.Format("定时关机助手 - 剩余 {0:00}:{1:00}:{2:00} 后{3}",
                 (int)remain.TotalHours, remain.Minutes, remain.Seconds, actionName);
-            string repeatText = State.ReadRepeat() != "none"
-                ? "（" + GetRepeatName(State.ReadRepeat()) + "）" : "";
-            _trayIcon.Text += repeatText;
         }
 
         private void RefreshStatus()
@@ -1143,6 +1331,19 @@ namespace ShutdownTimerApp
             string action = State.ReadAction();
             string actionName = ShutdownUtil.GetActionName(action);
             string repeat = State.ReadRepeat();
+
+            // 重复计划：由系统计划任务托管，显示静态描述（target 只是首次执行时刻）
+            if (repeat != "none")
+            {
+                string time = target.Value.ToString("HH:mm", CultureInfo.InvariantCulture);
+                lblStatusMain.Font = _fontMono;
+                lblStatusMain.Text = (repeat == "weekly" ? GetDayName(State.ReadDayOfWeek()) : "每天") + " " + time;
+                lblStatusMain.ForeColor = Theme.Success;
+                lblStatusSub.Text = actionName + "（" + GetRepeatName(repeat) + "重复，系统计划任务）";
+                lblStatusSub.ForeColor = Theme.TextDim;
+                return;
+            }
+
             if (target.Value <= DateTime.Now)
             {
                 lblStatusMain.Text = "已到时间，" + actionName + "即将执行";
@@ -1198,12 +1399,24 @@ namespace ShutdownTimerApp
             }
 
             bool repeatPlan = repeat != "none";
+            string dayOfWeek = "MON";
 
             if (repeatPlan)
             {
-                // 重复计划：统一由程序到点触发并安排下一次（程序需保持运行）
-                // 不调用系统级 shutdown /t，避免与重复排程冲突
-                _localActionFired = false;
+                // 重复计划：创建 Windows 计划任务，系统级托管，关机重启后照常执行
+                dayOfWeek = GetSelectedDayOfWeek();
+                string time = target.ToString("HH:mm", CultureInfo.InvariantCulture);
+                string outText;
+                int code = repeat == "weekly"
+                    ? TaskScheduler.CreateWeekly(dayOfWeek, time, action, out outText)
+                    : TaskScheduler.CreateDaily(time, action, out outText);
+                if (code != 0)
+                {
+                    MessageBox.Show("创建计划任务失败（错误码 " + code + "）：\n" + outText,
+                        "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    Log.Write("schedule", "创建计划任务失败 code=" + code + " " + outText);
+                    return;
+                }
             }
             else if (ShutdownUtil.SupportsDelay(action))
             {
@@ -1229,13 +1442,21 @@ namespace ShutdownTimerApp
                 _localActionFired = false;
             }
 
-            State.SaveTarget(target, action, repeat);
+            State.SaveTarget(target, action, repeat, dayOfWeek);
             _reminderShown = false;
-            string repeatText = repeatPlan ? "（" + GetRepeatName(repeat) + "重复）" : "";
+            string repeatText = repeatPlan
+                ? (repeat == "weekly"
+                    ? "（每" + GetDayName(dayOfWeek) + " " + target.ToString("HH:mm", CultureInfo.InvariantCulture) + "）"
+                    : "（每天 " + target.ToString("HH:mm", CultureInfo.InvariantCulture) + "）")
+                : "";
             Log.Write("schedule",
-                actionName + " @" + target.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
-                + (repeatPlan ? " " + GetRepeatName(repeat) + "重复" : ""));
-            MessageBox.Show("已安排" + actionName + "：" + target.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                actionName + " @" + (repeatPlan
+                    ? (repeat == "weekly" ? "每周" + dayOfWeek : "每天") + " " + target.ToString("HH:mm", CultureInfo.InvariantCulture)
+                    : target.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)));
+            MessageBox.Show("已安排" + actionName + "：" +
+                (repeatPlan
+                    ? (repeat == "weekly" ? "每" + GetDayName(dayOfWeek) : "每天") + " " + target.ToString("HH:mm", CultureInfo.InvariantCulture)
+                    : target.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))
                 + repeatText,
                 "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Information);
             RefreshStatus();
@@ -1246,12 +1467,37 @@ namespace ShutdownTimerApp
             CancelPlan();
         }
 
-        // 取消当前计划：取消系统 shutdown 计划 + 清空本地状态。返回是否有计划被取消
+        // 取消当前计划：重复计划删系统计划任务，否则取消系统 shutdown 计划。返回是否有计划被取消
         private bool CancelPlan()
         {
+            string repeat = State.ReadRepeat();
             string outText;
-            int code = ShutdownUtil.Run("/a", out outText);
-            if (code == 0)
+
+            if (repeat != "none")
+            {
+                // 重复计划：删除 Windows 计划任务
+                int code = TaskScheduler.Delete(out outText);
+                if (code == 0)
+                {
+                    MessageBox.Show("已取消重复计划（删除计划任务）。", "定时关机助手",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    Log.Write("cancel", "已删除计划任务 " + TaskScheduler.TaskName);
+                }
+                else
+                {
+                    MessageBox.Show("删除计划任务失败（错误码 " + code + "）：\n" + outText,
+                        "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    Log.Write("cancel", "删除计划任务失败 code=" + code + " " + outText);
+                }
+                State.Clear();
+                _localActionFired = true;
+                _reminderShown = true;
+                RefreshStatus();
+                return code == 0;
+            }
+
+            int c2 = ShutdownUtil.Run("/a", out outText);
+            if (c2 == 0)
             {
                 MessageBox.Show("已取消定时关机。", "定时关机助手",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1267,7 +1513,7 @@ namespace ShutdownTimerApp
             _localActionFired = true;
             _reminderShown = true;
             RefreshStatus();
-            return code == 0;
+            return c2 == 0;
         }
     }
 }

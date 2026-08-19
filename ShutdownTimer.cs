@@ -1,0 +1,1273 @@
+﻿using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace ShutdownTimerApp
+{
+    // 版本信息（开源发布用）
+    internal static class VersionInfo
+    {
+        public const string Version = "1.0.0";
+        public const string Name = "定时关机助手";
+        public const string Description = "轻量级定时关机/重启/注销/睡眠工具（C# WinForms）";
+        public const string RepoUrl = "https://github.com/";
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            if (args.Length > 0 && args[0] == "-selftest")
+            {
+                return Selftest.Run();
+            }
+            if (args.Length > 0 && (args[0] == "-version" || args[0] == "--version"))
+            {
+                MessageBox.Show(VersionInfo.Name + " v" + VersionInfo.Version + "\n" + VersionInfo.Description,
+                    "版本信息", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 0;
+            }
+
+            bool createdNew;
+            using (var mutex = new Mutex(true, "ShutdownTimerApp_SingleInstance", out createdNew))
+            {
+                if (!createdNew)
+                {
+                    MessageBox.Show("定时关机助手已经在运行了。", "提示",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return 0;
+                }
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new MainForm());
+            }
+            return 0;
+        }
+    }
+
+    internal static class Selftest
+    {
+        public static int Run()
+        {
+            string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "shutdown-timer-selftest.txt");
+            string log = "SELFTEST " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + "\r\n";
+            int result = 0;
+            try
+            {
+                string sys32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                string shutdownExe = System.IO.Path.Combine(sys32, "shutdown.exe");
+                bool exists = File.Exists(shutdownExe);
+                log += "shutdown.exe exists: " + exists + "\r\n";
+                if (!exists) result = 1;
+
+                string outText;
+                int code = ShutdownUtil.Run("/?", out outText);
+                log += "shutdown /? exit code: " + code + " (0=normal; nonzero may mean restricted environment)\r\n";
+
+                log += "state file: " + State.StateFile + "\r\n";
+                Log.Write("selftest", "日志写入测试");
+                log += "log file writable: " + (File.Exists(Log.LogFile) ? "yes" : "no") + "\r\n";
+                log += (result == 0 ? "SELFTEST OK" : "SELFTEST FAIL");
+            }
+            catch (Exception ex)
+            {
+                result = 2;
+                log += "EXCEPTION: " + ex.Message + "\r\n";
+                log += "SELFTEST FAIL";
+            }
+            try { File.WriteAllText(logPath, log); } catch { }
+            return result;
+        }
+    }
+
+    internal static class State
+    {
+        private static readonly string Dir = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ShutdownTimer");
+        public static readonly string StateFile = System.IO.Path.Combine(Dir, "state.txt");
+        private const string TimeFormat = "yyyy-MM-dd HH:mm:ss";
+
+        // state 文件 v3 格式：
+        //   第一行 目标时间 yyyy-MM-dd HH:mm:ss
+        //   第二行 操作类型（shutdown/restart/logoff/sleep）
+        //   第三行 重复（none/daily/weekly，可选）
+        // 旧版单行/两行格式仍可读取（默认 shutdown + none）
+        public static DateTime? ReadTarget()
+        {
+            try
+            {
+                if (!File.Exists(StateFile)) return null;
+                string[] lines = File.ReadAllLines(StateFile);
+                if (lines.Length == 0) return null;
+                string text = lines[0].Trim();
+                if (string.IsNullOrEmpty(text)) return null;
+                DateTime t;
+                if (DateTime.TryParseExact(text, TimeFormat, CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out t))
+                {
+                    return t;
+                }
+                return null;
+            }
+            catch { return null; }
+        }
+
+        public static string ReadAction()
+        {
+            try
+            {
+                if (!File.Exists(StateFile)) return "shutdown";
+                string[] lines = File.ReadAllLines(StateFile);
+                if (lines.Length < 2) return "shutdown";
+                string action = lines[1].Trim();
+                if (action == "restart" || action == "logoff" || action == "sleep")
+                    return action;
+                return "shutdown";
+            }
+            catch { return "shutdown"; }
+        }
+
+        public static string ReadRepeat()
+        {
+            try
+            {
+                if (!File.Exists(StateFile)) return "none";
+                string[] lines = File.ReadAllLines(StateFile);
+                if (lines.Length < 3) return "none";
+                string repeat = lines[2].Trim();
+                if (repeat == "daily" || repeat == "weekly")
+                    return repeat;
+                return "none";
+            }
+            catch { return "none"; }
+        }
+
+        public static void SaveTarget(DateTime target, string action, string repeat)
+        {
+            try
+            {
+                Directory.CreateDirectory(Dir);
+                File.WriteAllText(StateFile,
+                    target.ToString(TimeFormat, CultureInfo.InvariantCulture) + "\r\n"
+                    + action + "\r\n" + repeat);
+            }
+            catch { }
+        }
+
+        public static void Clear()
+        {
+            try { if (File.Exists(StateFile)) File.Delete(StateFile); } catch { }
+        }
+    }
+
+    // 操作日志：记录安排/取消/执行等关键事件，便于排查"为什么关机了"
+    internal static class Log
+    {
+        private static readonly string Dir = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ShutdownTimer");
+        public static readonly string LogFile = System.IO.Path.Combine(Dir, "log.txt");
+        private static readonly object _lock = new object();
+
+        public static void Write(string evt, string detail)
+        {
+            try
+            {
+                lock (_lock)
+                {
+                    Directory.CreateDirectory(Dir);
+                    File.AppendAllText(LogFile,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                        + " | " + evt + " | " + detail + "\r\n");
+                }
+            }
+            catch { }
+        }
+    }
+
+    internal static class ShutdownUtil
+    {
+        // 操作类型 → shutdown 命令参数（/l 注销、/h 休眠不支持 /t 延迟，
+        // 由程序到点触发；/s /r 走系统级延迟）
+        public static string GetActionArg(string action)
+        {
+            switch (action)
+            {
+                case "restart": return "/r";
+                case "logoff": return "/l";
+                case "sleep": return "/h";
+                default: return "/s";
+            }
+        }
+
+        public static string GetActionName(string action)
+        {
+            switch (action)
+            {
+                case "restart": return "重启";
+                case "logoff": return "注销";
+                case "sleep": return "睡眠";
+                default: return "关机";
+            }
+        }
+
+        // 该类型是否支持系统级延迟（/t）。注销/休眠立即执行，需要程序到点触发
+        public static bool SupportsDelay(string action)
+        {
+            return action != "logoff" && action != "sleep";
+        }
+
+        public static int Run(string args, out string output)
+        {
+            output = "";
+            try
+            {
+                var psi = new ProcessStartInfo("shutdown.exe", args)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string o = p.StandardOutput.ReadToEnd();
+                    string e = p.StandardError.ReadToEnd();
+                    p.WaitForExit();
+                    output = (o + e).Trim();
+                    return p.ExitCode;
+                }
+            }
+            catch (Exception ex)
+            {
+                output = ex.Message;
+                return -1;
+            }
+        }
+    }
+
+    // ==================== 主题与通用绘制 ====================
+
+    internal static class Theme
+    {
+        public static readonly Color WindowBg = Color.FromArgb(27, 29, 35);      // #1B1D23
+        public static readonly Color CardBg = Color.FromArgb(37, 40, 50);        // #252832
+        public static readonly Color CardBorder = Color.FromArgb(52, 58, 70);    // #343A46
+        public static readonly Color TextMain = Color.FromArgb(232, 234, 237);   // #E8EAED
+        public static readonly Color TextDim = Color.FromArgb(154, 160, 166);    // #9AA0A6
+        public static readonly Color Accent = Color.FromArgb(79, 140, 255);      // #4F8CFF
+        public static readonly Color AccentHover = Color.FromArgb(98, 156, 255);
+        public static readonly Color AccentDown = Color.FromArgb(64, 122, 235);
+        public static readonly Color Success = Color.FromArgb(63, 185, 80);      // #3FB950
+        public static readonly Color Warning = Color.FromArgb(210, 153, 34);     // #D29922
+        public static readonly Color FieldBg = Color.FromArgb(30, 32, 40);       // 输入框底色
+        public static readonly Color FieldBorder = Color.FromArgb(60, 66, 80);
+        public static readonly Color BtnSecondary = Color.FromArgb(42, 46, 58);
+        public static readonly Color BtnSecondaryHover = Color.FromArgb(48, 52, 64);
+        public static readonly Color BtnSecondaryDown = Color.FromArgb(58, 62, 74);
+
+        // 基础字号（96 DPI 基准），MainForm 按 DPI 缩放后使用
+        public static readonly float TitleSize = 20F;
+        public static readonly float SubtitleSize = 9F;
+        public static readonly float BodySize = 10F;
+        public static readonly float SmallSize = 9F;
+        public static readonly float ButtonSize = 10.5F;
+        public static readonly float MonoSize = 26F;
+
+        public static Font ScaleFont(Font f, float factor)
+        {
+            return new Font(f.FontFamily, f.Size * factor, f.Style, f.Unit);
+        }
+    }
+
+    internal static class GraphicsUtil
+    {
+        public static GraphicsPath RoundedRect(Rectangle r, int radius)
+        {
+            int d = radius * 2;
+            var p = new GraphicsPath();
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    // 圆角卡片面板（自绘背景，子控件覆盖其上）
+    internal class RoundedPanel : Panel
+    {
+        public int CornerRadius { get; set; }
+        public Color BorderColor { get; set; }
+
+        public RoundedPanel()
+        {
+            CornerRadius = 10;
+            BackColor = Theme.CardBg;
+            BorderColor = Theme.CardBorder;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // 不绘制默认矩形背景，只画圆角
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (var path = GraphicsUtil.RoundedRect(rect, CornerRadius))
+            using (var b = new SolidBrush(BackColor))
+            {
+                g.FillPath(b, path);
+                using (var pen = new Pen(BorderColor))
+                    g.DrawPath(pen, path);
+            }
+        }
+    }
+
+    // 圆角按钮（主/次两种风格，悬停与按下变色）
+    internal class ModernButton : Button
+    {
+        public bool IsPrimary { get; set; }
+
+        private bool _hover;
+        private bool _down;
+
+        public ModernButton()
+        {
+            IsPrimary = true;
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            ForeColor = Color.White;
+            // Font 由 MainForm 按 DPI 缩放后设置
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _down = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _down = false; Invalidate(); base.OnMouseUp(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            Color fill;
+            if (IsPrimary)
+                fill = _down ? Theme.AccentDown : (_hover ? Theme.AccentHover : Theme.Accent);
+            else
+                fill = _down ? Theme.BtnSecondaryDown : (_hover ? Theme.BtnSecondaryHover : Theme.BtnSecondary);
+
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (var path = GraphicsUtil.RoundedRect(rect, 8))
+            using (var b = new SolidBrush(fill))
+            {
+                g.FillPath(b, path);
+                if (!IsPrimary)
+                {
+                    using (var pen = new Pen(Theme.FieldBorder))
+                        g.DrawPath(pen, path);
+                }
+            }
+
+            TextRenderer.DrawText(g, Text, Font, rect, ForeColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    // 自绘圆形单选钮（继承 Control 而非 RadioButton：
+    // RadioButton 基类不完全支持 UserPaint，系统默认绘制会和自绘重叠导致文字重影）
+    internal class ModernRadioButton : Control
+    {
+        private bool _checked;
+
+        public bool Checked
+        {
+            get { return _checked; }
+            set
+            {
+                if (_checked != value)
+                {
+                    _checked = value;
+                    Invalidate();
+                    EventHandler h = CheckedChanged;
+                    if (h != null) h(this, EventArgs.Empty);
+                }
+            }
+        }
+
+        public event EventHandler CheckedChanged;
+
+        public ModernRadioButton()
+        {
+            ForeColor = Theme.TextMain;
+            BackColor = Theme.CardBg;
+            // Font 由 MainForm 按 DPI 缩放后设置
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+            Checked = !Checked;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            // 圆圈大小按控件高度比例，自动适配 DPI 缩放
+            int d = (int)(Height * 0.46f);
+            if (d < 12) d = 12;
+            int cy = Height / 2;
+            var circle = new Rectangle(2, cy - d / 2, d, d);
+            Color ring = Checked ? Theme.Accent : Theme.TextDim;
+            using (var pen = new Pen(ring, 2F))
+                g.DrawEllipse(pen, circle);
+            if (Checked)
+            {
+                using (var b = new SolidBrush(Theme.Accent))
+                    g.FillEllipse(b, circle.X + d / 5, circle.Y + d / 5, d - d * 2 / 5, d - d * 2 / 5);
+            }
+
+            int gap = (int)(Height * 0.2f);
+            var textRect = new Rectangle(circle.Right + gap, 0, Width - circle.Right - gap, Height);
+            TextRenderer.DrawText(g, Text, Font, textRect, Checked ? Theme.TextMain : Theme.TextDim,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    // 完全自控的数字输入框：深色样式，无系统 UpDown 箭头，支持键盘上下键/滚轮/范围校验
+    internal class ModernNumberBox : TextBox
+    {
+        public int Minimum { get; set; }
+        public int Maximum { get; set; }
+
+        public int Value
+        {
+            get
+            {
+                int v;
+                return int.TryParse(Text, out v) ? v : Minimum;
+            }
+            set { Text = value.ToString(); }
+        }
+
+        public ModernNumberBox()
+        {
+            Maximum = 100;
+            BorderStyle = BorderStyle.FixedSingle;
+            BackColor = Theme.FieldBg;
+            ForeColor = Theme.TextMain;
+            TextAlign = HorizontalAlignment.Center;
+            MaxLength = 5;
+        }
+
+        protected override void OnKeyPress(KeyPressEventArgs e)
+        {
+            base.OnKeyPress(e);
+            if (!char.IsDigit(e.KeyChar) && !char.IsControl(e.KeyChar))
+                e.Handled = true;
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Up) { SetClamped(Value + 1); e.Handled = true; }
+            else if (e.KeyCode == Keys.Down) { SetClamped(Value - 1); e.Handled = true; }
+            else base.OnKeyDown(e);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            SetClamped(Value + (e.Delta > 0 ? 1 : -1));
+            base.OnMouseWheel(e);
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            SetClamped(Value);
+        }
+
+        private void SetClamped(int v)
+        {
+            if (v < Minimum) v = Minimum;
+            if (v > Maximum) v = Maximum;
+            Text = v.ToString();
+        }
+    }
+
+    // 到点前 30 秒的提醒窗：置顶、带声音，可选择取消计划或关闭提醒
+    internal class ReminderForm : Form
+    {
+        private readonly Action _onCancel;
+        private readonly string _actionName;
+        private readonly float _scale;
+
+        public ReminderForm(string actionName, Action onCancel, float scale)
+        {
+            _onCancel = onCancel;
+            _actionName = actionName;
+            _scale = scale;
+
+            Text = "定时关机助手提醒";
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            TopMost = true;
+            ShowInTaskbar = false;
+            BackColor = Theme.WindowBg;
+            ForeColor = Theme.TextMain;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+
+            // 直接用主窗口的 DPI 缩放（Show() 出来的窗口 OnLoad 时 GetDpiForWindow 会返回 96）
+            float scale = _scale;
+
+            var fontTitle = new Font("Microsoft YaHei UI", 11F * scale, FontStyle.Bold);
+            var fontBody = new Font("Microsoft YaHei UI", 10F * scale);
+            var fontBtn = new Font("Microsoft YaHei UI", 10F * scale, FontStyle.Bold);
+
+            ClientSize = new Size((int)(360 * scale), (int)(150 * scale));
+
+            var lblTitle = new Label();
+            lblTitle.Text = "定时操作即将执行";
+            lblTitle.Bounds = new Rectangle((int)(18 * scale), (int)(14 * scale),
+                (int)(324 * scale), (int)(24 * scale));
+            lblTitle.Font = fontTitle;
+            lblTitle.ForeColor = Theme.TextMain;
+            Controls.Add(lblTitle);
+
+            var lblMsg = new Label();
+            lblMsg.Text = "系统将在 30 秒后" + _actionName + "，是否取消？";
+            lblMsg.Bounds = new Rectangle((int)(18 * scale), (int)(48 * scale),
+                (int)(324 * scale), (int)(28 * scale));
+            lblMsg.Font = fontBody;
+            lblMsg.ForeColor = Theme.TextDim;
+            Controls.Add(lblMsg);
+
+            var btnCancelPlan = new ModernButton();
+            btnCancelPlan.Text = "取消计划";
+            btnCancelPlan.Bounds = new Rectangle((int)(30 * scale), (int)(96 * scale),
+                (int)(140 * scale), (int)(36 * scale));
+            btnCancelPlan.Font = fontBtn;
+            btnCancelPlan.Click += (s, ev) => { _onCancel(); Close(); };
+            Controls.Add(btnCancelPlan);
+
+            var btnDismiss = new ModernButton();
+            btnDismiss.Text = "知道了";
+            btnDismiss.IsPrimary = false;
+            btnDismiss.Bounds = new Rectangle((int)(190 * scale), (int)(96 * scale),
+                (int)(140 * scale), (int)(36 * scale));
+            btnDismiss.Font = fontBtn;
+            btnDismiss.Click += (s, ev) => Close();
+            Controls.Add(btnDismiss);
+
+            SetDarkTitleBar();
+        }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        private void SetDarkTitleBar()
+        {
+            try
+            {
+                int useDark = 1;
+                int r20 = DwmSetWindowAttribute(Handle, 20, ref useDark, sizeof(int));
+                if (r20 != 0)
+                    DwmSetWindowAttribute(Handle, 19, ref useDark, sizeof(int));
+            }
+            catch { }
+        }
+    }
+
+    internal class MainForm : Form
+    {
+        private readonly ModernRadioButton rbCountdown = new ModernRadioButton();
+        private readonly ModernRadioButton rbAtTime = new ModernRadioButton();
+        private readonly ModernRadioButton rbShutdown = new ModernRadioButton();
+        private readonly ModernRadioButton rbRestart = new ModernRadioButton();
+        private readonly ModernRadioButton rbLogoff = new ModernRadioButton();
+        private readonly ModernRadioButton rbSleep = new ModernRadioButton();
+        private readonly ModernRadioButton rbRepeatNone = new ModernRadioButton();
+        private readonly ModernRadioButton rbRepeatDaily = new ModernRadioButton();
+        private readonly ModernRadioButton rbRepeatWeekly = new ModernRadioButton();
+        private readonly ModernNumberBox numMinutes = new ModernNumberBox();
+        private readonly ModernNumberBox numHour = new ModernNumberBox();
+        private readonly ModernNumberBox numMinute = new ModernNumberBox();
+        private readonly ModernButton btnApply = new ModernButton();
+        private readonly ModernButton btnCancel = new ModernButton();
+        private readonly Label lblStatusMain = new Label();
+        private readonly Label lblStatusSub = new Label();
+        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+
+        // 系统托盘（安排后最小化到托盘，托盘菜单可取消/退出）
+        private NotifyIcon _trayIcon;
+        private ContextMenuStrip _trayMenu;
+        private bool _reallyExit;
+
+        // 注销/睡眠由程序到点触发，防重复
+        private bool _localActionFired;
+
+        // 到点前 30 秒提醒已显示（安排新计划时重置）
+        private bool _reminderShown;
+
+        // 高 DPI 缩放（OnLoad 中初始化，窗口定位后才能拿到真实 DPI）
+        private float _scale = 1F;
+        private Font _fontTitle, _fontSubtitle, _fontBody, _fontSmall, _fontButton, _fontMono;
+
+        public MainForm()
+        {
+            Text = "定时关机助手";
+            Font = new Font("Microsoft YaHei UI", 9F);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Theme.WindowBg;
+            ForeColor = Theme.TextMain;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        }
+
+        private Rectangle Rect(int x, int y, int w, int h)
+        {
+            return new Rectangle((int)(x * _scale), (int)(y * _scale), (int)(w * _scale), (int)(h * _scale));
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+
+            // 窗口已定位到显示器，此时才是真实 DPI。
+            // 注意：.NET 4.0 目标下 WinForms DeviceDpi 在 PerMonitorV2 下恒返回 96，
+            // 必须用 GetDpiForWindow P/Invoke 拿真实值（实测 144）。
+            uint dpi = GetDpiForWindow(Handle);
+            if (dpi == 0) dpi = (uint)DeviceDpi;
+            _scale = dpi / 96F;
+            if (_scale < 1F) _scale = 1F;
+
+            Font = new Font("Microsoft YaHei UI", 9F * _scale);
+            _fontTitle = new Font("Microsoft YaHei UI", Theme.TitleSize * _scale, FontStyle.Bold);
+            _fontSubtitle = new Font("Microsoft YaHei UI", Theme.SubtitleSize * _scale);
+            _fontBody = new Font("Microsoft YaHei UI", Theme.BodySize * _scale);
+            _fontSmall = new Font("Microsoft YaHei UI", Theme.SmallSize * _scale);
+            _fontButton = new Font("Microsoft YaHei UI", Theme.ButtonSize * _scale, FontStyle.Bold);
+            _fontMono = new Font("Consolas", Theme.MonoSize * _scale, FontStyle.Bold);
+
+            ClientSize = new Size((int)(460 * _scale), (int)(486 * _scale));
+
+            BuildUi();
+
+            timer.Interval = 1000;
+            timer.Tick += Timer_Tick;
+            timer.Start();
+
+            RefreshStatus();
+
+            SetDarkTitleBar();
+            InitTray();
+
+            Log.Write("startup", "程序启动，日志文件：" + Log.LogFile);
+        }
+
+        // 初始化系统托盘：图标 + 右键菜单 + Tooltip 剩余时间
+        private void InitTray()
+        {
+            _trayMenu = new ContextMenuStrip();
+            _trayMenu.BackColor = Theme.CardBg;
+            _trayMenu.ForeColor = Theme.TextMain;
+
+            var itemShow = new ToolStripMenuItem("显示主窗口");
+            itemShow.Click += (s, e) => ShowMainWindow();
+            _trayMenu.Items.Add(itemShow);
+
+            var itemCancel = new ToolStripMenuItem("取消定时操作");
+            itemCancel.Click += (s, e) => CancelPlan();
+            _trayMenu.Items.Add(itemCancel);
+
+            _trayMenu.Items.Add(new ToolStripSeparator());
+
+            var itemAbout = new ToolStripMenuItem("关于");
+            itemAbout.Click += (s, e) => MessageBox.Show(
+                VersionInfo.Name + " v" + VersionInfo.Version + "\n" + VersionInfo.Description
+                + "\n\n这是一个开源项目，代码见 README。",
+                "关于", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            _trayMenu.Items.Add(itemAbout);
+
+            var itemExit = new ToolStripMenuItem("退出");
+            itemExit.Click += (s, e) => { _reallyExit = true; Close(); };
+            _trayMenu.Items.Add(itemExit);
+
+            _trayIcon = new NotifyIcon();
+            _trayIcon.Icon = Icon;
+            _trayIcon.Text = "定时关机助手";
+            _trayIcon.ContextMenuStrip = _trayMenu;
+            _trayIcon.Visible = true;
+            _trayIcon.DoubleClick += (s, e) => ShowMainWindow();
+        }
+
+        private void ShowMainWindow()
+        {
+            Show();
+            WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // 点 X 最小化到托盘，不退出（定时任务仍在后台运行）；托盘菜单「退出」才真正退出
+            if (e.CloseReason == CloseReason.UserClosing && !_reallyExit)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (_trayIcon != null)
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.Dispose();
+            }
+            base.OnFormClosed(e);
+        }
+
+        // 让标题栏跟随深色主题（Win10 1809+）
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        private void SetDarkTitleBar()
+        {
+            try
+            {
+                int useDark = 1;
+                // 注意：.NET Framework 程序无 manifest 时 Environment.OSVersion 会返回 6.2
+                // 兼容版本号，所以不能依赖版本判断，直接尝试 attr=20（Win10 1903+）再退到 19
+                int r20 = DwmSetWindowAttribute(Handle, 20, ref useDark, sizeof(int));
+                if (r20 != 0)
+                    DwmSetWindowAttribute(Handle, 19, ref useDark, sizeof(int));
+            }
+            catch { }
+        }
+
+        private void StyleNumberField(ModernNumberBox n, int max, int value)
+        {
+            n.Minimum = 0;
+            n.Maximum = max;
+            n.Value = value;
+            n.Font = _fontBody;
+        }
+
+        private void UpdateModeEnabled()
+        {
+            numMinutes.Enabled = rbCountdown.Checked;
+            numHour.Enabled = rbAtTime.Checked;
+            numMinute.Enabled = rbAtTime.Checked;
+            // 重复计划只在指定时间模式下可用
+            rbRepeatNone.Enabled = rbAtTime.Checked;
+            rbRepeatDaily.Enabled = rbAtTime.Checked;
+            rbRepeatWeekly.Enabled = rbAtTime.Checked;
+        }
+
+        private string GetSelectedAction()
+        {
+            if (rbRestart.Checked) return "restart";
+            if (rbLogoff.Checked) return "logoff";
+            if (rbSleep.Checked) return "sleep";
+            return "shutdown";
+        }
+
+        private string GetSelectedRepeat()
+        {
+            if (rbRepeatDaily.Checked) return "daily";
+            if (rbRepeatWeekly.Checked) return "weekly";
+            return "none";
+        }
+
+        private static string GetRepeatName(string repeat)
+        {
+            if (repeat == "daily") return "每天";
+            if (repeat == "weekly") return "每周";
+            return "不重复";
+        }
+
+        // 重复计划的间隔（天）
+        private static int GetRepeatDays(string repeat)
+        {
+            if (repeat == "weekly") return 7;
+            return 1; // daily 或未知都按 1 天
+        }
+
+        private void BuildUi()
+        {
+            // ---- 标题区 ----
+            var lblTitle = new Label();
+            lblTitle.Text = "定时关机助手";
+            lblTitle.Bounds = Rect(22, 16, 300, 40);
+            lblTitle.Font = _fontTitle;
+            lblTitle.ForeColor = Theme.TextMain;
+            Controls.Add(lblTitle);
+
+            var lblSubtitle = new Label();
+            lblSubtitle.Text = "安排系统自动关机，到点执行，可随时取消";
+            lblSubtitle.Bounds = Rect(24, 58, 400, 20);
+            lblSubtitle.Font = _fontSubtitle;
+            lblSubtitle.ForeColor = Theme.TextDim;
+            Controls.Add(lblSubtitle);
+
+            // ---- 卡片一：关机方式 ----
+            var grp = new RoundedPanel();
+            grp.Bounds = Rect(22, 88, 416, 190);
+
+            var lblMode = new Label();
+            lblMode.Text = "关机方式";
+            lblMode.Bounds = Rect(16, 10, 100, 16);
+            lblMode.Font = _fontSmall;
+            lblMode.ForeColor = Theme.TextDim;
+            grp.Controls.Add(lblMode);
+
+            rbCountdown.Text = "倒计时关机";
+            rbCountdown.Bounds = Rect(16, 34, 120, 26);
+            rbCountdown.Checked = true;
+            rbCountdown.Font = _fontBody;
+            grp.Controls.Add(rbCountdown);
+
+            StyleNumberField(numMinutes, 10080, 30);
+            numMinutes.Bounds = Rect(144, 36, 70, 26);
+            grp.Controls.Add(numMinutes);
+
+            var lblMinutes = new Label();
+            lblMinutes.Text = "分钟后自动关机";
+            lblMinutes.Bounds = Rect(220, 40, 130, 20);
+            lblMinutes.Font = _fontSmall;
+            lblMinutes.ForeColor = Theme.TextDim;
+            grp.Controls.Add(lblMinutes);
+
+            rbAtTime.Text = "指定时间关机";
+            rbAtTime.Bounds = Rect(16, 70, 130, 26);
+            rbAtTime.Font = _fontBody;
+            grp.Controls.Add(rbAtTime);
+
+            StyleNumberField(numHour, 23, 23);
+            numHour.Bounds = Rect(144, 72, 56, 26);
+            grp.Controls.Add(numHour);
+
+            var lblColon = new Label();
+            lblColon.Text = ":";
+            lblColon.Bounds = Rect(202, 74, 12, 20);
+            lblColon.Font = _fontBody;
+            lblColon.ForeColor = Theme.TextMain;
+            lblColon.TextAlign = ContentAlignment.MiddleCenter;
+            grp.Controls.Add(lblColon);
+
+            StyleNumberField(numMinute, 59, 0);
+            numMinute.Bounds = Rect(216, 72, 56, 26);
+            grp.Controls.Add(numMinute);
+
+            var lblAt = new Label();
+            lblAt.Text = "到点关机（已过则次日）";
+            lblAt.Bounds = Rect(280, 76, 130, 20);
+            lblAt.Font = _fontSmall;
+            lblAt.ForeColor = Theme.TextDim;
+            grp.Controls.Add(lblAt);
+
+            // ---- 操作类型行 ----
+            var lblAction = new Label();
+            lblAction.Text = "操作类型";
+            lblAction.Bounds = Rect(16, 114, 60, 16);
+            lblAction.Font = _fontSmall;
+            lblAction.ForeColor = Theme.TextDim;
+            grp.Controls.Add(lblAction);
+
+            rbShutdown.Text = "关机";
+            rbShutdown.Bounds = Rect(80, 110, 66, 26);
+            rbShutdown.Checked = true;
+            rbShutdown.Font = _fontBody;
+            grp.Controls.Add(rbShutdown);
+
+            rbRestart.Text = "重启";
+            rbRestart.Bounds = Rect(152, 110, 66, 26);
+            rbRestart.Font = _fontBody;
+            grp.Controls.Add(rbRestart);
+
+            rbLogoff.Text = "注销";
+            rbLogoff.Bounds = Rect(224, 110, 66, 26);
+            rbLogoff.Font = _fontBody;
+            grp.Controls.Add(rbLogoff);
+
+            rbSleep.Text = "睡眠";
+            rbSleep.Bounds = Rect(296, 110, 66, 26);
+            rbSleep.Font = _fontBody;
+            grp.Controls.Add(rbSleep);
+
+            // ---- 重复计划行 ----
+            var lblRepeat = new Label();
+            lblRepeat.Text = "重复";
+            lblRepeat.Bounds = Rect(16, 154, 60, 16);
+            lblRepeat.Font = _fontSmall;
+            lblRepeat.ForeColor = Theme.TextDim;
+            grp.Controls.Add(lblRepeat);
+
+            rbRepeatNone.Text = "不重复";
+            rbRepeatNone.Bounds = Rect(80, 150, 70, 26);
+            rbRepeatNone.Checked = true;
+            rbRepeatNone.Font = _fontBody;
+            grp.Controls.Add(rbRepeatNone);
+
+            rbRepeatDaily.Text = "每天";
+            rbRepeatDaily.Bounds = Rect(160, 150, 66, 26);
+            rbRepeatDaily.Font = _fontBody;
+            grp.Controls.Add(rbRepeatDaily);
+
+            rbRepeatWeekly.Text = "每周";
+            rbRepeatWeekly.Bounds = Rect(240, 150, 66, 26);
+            rbRepeatWeekly.Font = _fontBody;
+            grp.Controls.Add(rbRepeatWeekly);
+
+            // 重复计划仅在指定时间模式下可用（倒计时结束后的重复没有意义）
+            rbRepeatDaily.Enabled = false;
+            rbRepeatWeekly.Enabled = false;
+
+            // 关机方式互斥（单选组）
+            rbCountdown.CheckedChanged += (s, e) =>
+            {
+                if (rbCountdown.Checked) rbAtTime.Checked = false;
+                UpdateModeEnabled();
+            };
+            rbAtTime.CheckedChanged += (s, e) =>
+            {
+                if (rbAtTime.Checked) rbCountdown.Checked = false;
+                UpdateModeEnabled();
+            };
+            UpdateModeEnabled();
+
+            // 操作类型互斥（单选组）
+            var actionGroup = new[] { rbShutdown, rbRestart, rbLogoff, rbSleep };
+            foreach (var rb in actionGroup)
+            {
+                var self = rb;
+                self.CheckedChanged += (s, e) =>
+                {
+                    if (self.Checked)
+                        foreach (var other in actionGroup)
+                            if (other != self) other.Checked = false;
+                };
+            }
+
+            // 重复计划互斥（单选组）
+            var repeatGroup = new[] { rbRepeatNone, rbRepeatDaily, rbRepeatWeekly };
+            foreach (var rb in repeatGroup)
+            {
+                var self = rb;
+                self.CheckedChanged += (s, e) =>
+                {
+                    if (self.Checked)
+                        foreach (var other in repeatGroup)
+                            if (other != self) other.Checked = false;
+                };
+            }
+
+            Controls.Add(grp);
+
+            // ---- 按钮行 ----
+            btnApply.Text = "安排关机";
+            btnApply.Bounds = Rect(22, 290, 200, 42);
+            btnApply.Font = _fontButton;
+            btnApply.Click += BtnApply_Click;
+            AcceptButton = btnApply;
+
+            btnCancel.Text = "取消关机";
+            btnCancel.IsPrimary = false;
+            btnCancel.Bounds = Rect(238, 290, 200, 42);
+            btnCancel.Font = _fontButton;
+            btnCancel.Click += BtnCancel_Click;
+
+            Controls.Add(btnApply);
+            Controls.Add(btnCancel);
+
+            // ---- 卡片二：当前计划 ----
+            var grp2 = new RoundedPanel();
+            grp2.Bounds = Rect(22, 344, 416, 128);
+
+            var lblPlan = new Label();
+            lblPlan.Text = "当前计划";
+            lblPlan.Bounds = Rect(16, 10, 100, 16);
+            lblPlan.Font = _fontSmall;
+            lblPlan.ForeColor = Theme.TextDim;
+            grp2.Controls.Add(lblPlan);
+
+            lblStatusMain.AutoSize = false;
+            lblStatusMain.UseMnemonic = false;
+            lblStatusMain.Bounds = Rect(16, 32, 384, 54);
+            lblStatusMain.TextAlign = ContentAlignment.MiddleCenter;
+            lblStatusMain.Font = _fontMono;
+            lblStatusMain.ForeColor = Theme.TextDim;
+            grp2.Controls.Add(lblStatusMain);
+
+            lblStatusSub.AutoSize = false;
+            lblStatusSub.UseMnemonic = false;
+            lblStatusSub.Bounds = Rect(16, 92, 384, 24);
+            lblStatusSub.TextAlign = ContentAlignment.MiddleCenter;
+            lblStatusSub.Font = _fontSmall;
+            lblStatusSub.ForeColor = Theme.TextDim;
+            grp2.Controls.Add(lblStatusSub);
+
+            Controls.Add(grp2);
+        }
+
+        private void Timer_Tick(object sender, EventArgs e)
+        {
+            RefreshStatus();
+            UpdateTrayText();
+
+            // 到点前 30 秒提醒（仅程序运行期间有效）
+            DateTime? target = State.ReadTarget();
+            if (target.HasValue && !_reminderShown)
+            {
+                TimeSpan remain = target.Value - DateTime.Now;
+                if (remain > TimeSpan.Zero && remain.TotalSeconds <= 30)
+                {
+                    _reminderShown = true;
+                    string actionName = ShutdownUtil.GetActionName(State.ReadAction());
+                    try { System.Media.SystemSounds.Exclamation.Play(); } catch { }
+                    var reminder = new ReminderForm(actionName, () => CancelPlan(), _scale);
+                    reminder.Show();
+                }
+            }
+
+            // 到点处理：重复计划 → 程序触发执行并安排下一次；
+            // 非重复的注销/睡眠 → 程序触发一次后清空；
+            // 非重复的关机/重启 → 由系统级 shutdown 计划执行（程序不干预）
+            if (target.HasValue && target.Value <= DateTime.Now)
+            {
+                string action = State.ReadAction();
+                string repeat = State.ReadRepeat();
+
+                if (repeat != "none")
+                {
+                    // 重复计划：执行当前动作，然后安排下一次
+                    if (!_localActionFired)
+                    {
+                        _localActionFired = true;
+                        string outText;
+                        string actionName = ShutdownUtil.GetActionName(action);
+                        ShutdownUtil.Run(ShutdownUtil.GetActionArg(action), out outText);
+                        DateTime next = target.Value.AddDays(GetRepeatDays(repeat));
+                        State.SaveTarget(next, action, repeat);
+                        Log.Write("executed", actionName + "（" + GetRepeatName(repeat) + "重复），已安排下次 "
+                            + next.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+                        _localActionFired = false;
+                        _reminderShown = false;
+                    }
+                }
+                else if (!_localActionFired && !ShutdownUtil.SupportsDelay(action))
+                {
+                    // 注销/睡眠（非重复）：程序触发一次后清空
+                    _localActionFired = true;
+                    string outText;
+                    string actionName = ShutdownUtil.GetActionName(action);
+                    ShutdownUtil.Run(ShutdownUtil.GetActionArg(action), out outText);
+                    State.Clear();
+                    Log.Write("executed", actionName + "（程序触发）");
+                }
+            }
+        }
+
+        // 托盘 Tooltip 显示剩余时间（NotifyIcon.Text 上限 63 字符）
+        private void UpdateTrayText()
+        {
+            if (_trayIcon == null) return;
+            DateTime? target = State.ReadTarget();
+            if (!target.HasValue)
+            {
+                _trayIcon.Text = "定时关机助手 - 未安排计划";
+                return;
+            }
+            string actionName = ShutdownUtil.GetActionName(State.ReadAction());
+            if (target.Value <= DateTime.Now)
+            {
+                _trayIcon.Text = "定时关机助手 - " + actionName + "即将执行";
+                return;
+            }
+            TimeSpan remain = target.Value - DateTime.Now;
+            _trayIcon.Text = string.Format("定时关机助手 - 剩余 {0:00}:{1:00}:{2:00} 后{3}",
+                (int)remain.TotalHours, remain.Minutes, remain.Seconds, actionName);
+            string repeatText = State.ReadRepeat() != "none"
+                ? "（" + GetRepeatName(State.ReadRepeat()) + "）" : "";
+            _trayIcon.Text += repeatText;
+        }
+
+        private void RefreshStatus()
+        {
+            DateTime? target = State.ReadTarget();
+            if (!target.HasValue)
+            {
+                lblStatusMain.Text = "未安排计划";
+                lblStatusMain.ForeColor = Theme.TextDim;
+                lblStatusSub.Text = "使用上方按钮安排一次定时操作";
+                lblStatusSub.ForeColor = Theme.TextDim;
+                return;
+            }
+            string action = State.ReadAction();
+            string actionName = ShutdownUtil.GetActionName(action);
+            string repeat = State.ReadRepeat();
+            if (target.Value <= DateTime.Now)
+            {
+                lblStatusMain.Text = "已到时间，" + actionName + "即将执行";
+                lblStatusMain.Font = _fontBody;
+                lblStatusMain.ForeColor = Theme.Warning;
+                lblStatusSub.Text = "如想取消请点击「取消关机」";
+                lblStatusSub.ForeColor = Theme.TextDim;
+                return;
+            }
+            lblStatusMain.Font = _fontMono;
+            TimeSpan remain = target.Value - DateTime.Now;
+            lblStatusMain.Text = string.Format(
+                "剩余 {0:00}:{1:00}:{2:00}",
+                (int)remain.TotalHours, remain.Minutes, remain.Seconds);
+            lblStatusMain.ForeColor = Theme.Success;
+            string repeatText = repeat != "none" ? "（" + GetRepeatName(repeat) + "重复）" : "";
+            lblStatusSub.Text = "将于 " + target.Value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                + " " + actionName + repeatText;
+            lblStatusSub.ForeColor = Theme.TextDim;
+        }
+
+        private void BtnApply_Click(object sender, EventArgs e)
+        {
+            string action = GetSelectedAction();
+            string actionName = ShutdownUtil.GetActionName(action);
+            string repeat = GetSelectedRepeat();
+
+            DateTime target;
+            if (rbCountdown.Checked)
+            {
+                target = DateTime.Now.AddMinutes((double)numMinutes.Value);
+                repeat = "none"; // 倒计时模式不支持重复
+            }
+            else
+            {
+                target = DateTime.Now.Date.AddHours((double)numHour.Value).AddMinutes((double)numMinute.Value);
+                if (target <= DateTime.Now) target = target.AddDays(1);
+            }
+
+            double raw = (target - DateTime.Now).TotalSeconds;
+            int seconds = (int)Math.Ceiling(raw);
+            if (seconds <= 0)
+            {
+                MessageBox.Show("目标时间已过，请重新设置。", "提示",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (seconds > 315360000)
+            {
+                MessageBox.Show("目标时间超过系统支持的 10 年上限。", "提示",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            bool repeatPlan = repeat != "none";
+
+            if (repeatPlan)
+            {
+                // 重复计划：统一由程序到点触发并安排下一次（程序需保持运行）
+                // 不调用系统级 shutdown /t，避免与重复排程冲突
+                _localActionFired = false;
+            }
+            else if (ShutdownUtil.SupportsDelay(action))
+            {
+                // 关机/重启（非重复）：系统级延迟计划，程序退出后仍然生效
+                string outText;
+                int code = ShutdownUtil.Run(ShutdownUtil.GetActionArg(action) + " /t " + seconds, out outText);
+                if (code == 1190)
+                {
+                    // 系统已有别的关机计划，先取消再重试
+                    ShutdownUtil.Run("/a", out outText);
+                    code = ShutdownUtil.Run(ShutdownUtil.GetActionArg(action) + " /t " + seconds, out outText);
+                }
+                if (code != 0)
+                {
+                    MessageBox.Show("设置失败（错误码 " + code + "）：" + outText,
+                        "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+            }
+            else
+            {
+                // 注销/睡眠（非重复）：shutdown 不支持延迟，记录计划由程序到点触发
+                _localActionFired = false;
+            }
+
+            State.SaveTarget(target, action, repeat);
+            _reminderShown = false;
+            string repeatText = repeatPlan ? "（" + GetRepeatName(repeat) + "重复）" : "";
+            Log.Write("schedule",
+                actionName + " @" + target.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                + (repeatPlan ? " " + GetRepeatName(repeat) + "重复" : ""));
+            MessageBox.Show("已安排" + actionName + "：" + target.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                + repeatText,
+                "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            RefreshStatus();
+        }
+
+        private void BtnCancel_Click(object sender, EventArgs e)
+        {
+            CancelPlan();
+        }
+
+        // 取消当前计划：取消系统 shutdown 计划 + 清空本地状态。返回是否有计划被取消
+        private bool CancelPlan()
+        {
+            string outText;
+            int code = ShutdownUtil.Run("/a", out outText);
+            if (code == 0)
+            {
+                MessageBox.Show("已取消定时关机。", "定时关机助手",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Log.Write("cancel", "已取消系统关机计划");
+            }
+            else
+            {
+                MessageBox.Show("没有检测到待执行的关机计划。", "提示",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Log.Write("cancel", "尝试取消但无系统计划");
+            }
+            State.Clear();
+            _localActionFired = true;
+            _reminderShown = true;
+            RefreshStatus();
+            return code == 0;
+        }
+    }
+}

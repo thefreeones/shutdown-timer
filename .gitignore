@@ -1,0 +1,13 @@
+# Build output
+*.exe
+!shutdown-timer.ico
+
+# Release packages
+*.zip
+
+# Backup
+*.bak
+
+# IDE
+.vs/
+*.user

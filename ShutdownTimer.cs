@@ -1,22 +1,58 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace ShutdownTimerApp
 {
     // 版本信息（开源发布用）
     internal static class VersionInfo
     {
-        public const string Version = "1.1.0";
+        public const string Version = "1.3.1";
         public const string Name = "定时关机助手";
         public const string Description = "轻量级定时关机/重启/注销/睡眠工具（C# WinForms）";
         public const string RepoUrl = "https://github.com/";
+    }
+
+    // ==================== 数据目录 ====================
+
+    // 计划/日志默认存 %LOCALAPPDATA%\ShutdownTimer。
+    // 看门狗进程以 SYSTEM 身份运行——SYSTEM 的 LOCALAPPDATA 指向 systemprofile，
+    // 找不到用户数据，所以注册看门狗时把用户数据目录写进任务命令行，
+    // SYSTEM 侧启动后通过 SetBaseDir 覆盖到这里。
+    internal static class Paths
+    {
+        private static string _overrideDir;
+
+        public static string BaseDir
+        {
+            get
+            {
+                if (_overrideDir != null) return _overrideDir;
+                return System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ShutdownTimer");
+            }
+        }
+
+        public static void SetBaseDir(string dir)
+        {
+            _overrideDir = dir;
+        }
+
+        public static string StateFile { get { return System.IO.Path.Combine(BaseDir, "state.txt"); } }
+        public static string LogFile { get { return System.IO.Path.Combine(BaseDir, "log.txt"); } }
+        public static string LastFiredFile { get { return System.IO.Path.Combine(BaseDir, "lastfired.txt"); } }
+        public static string HeartbeatFile { get { return System.IO.Path.Combine(BaseDir, "heartbeat.txt"); } }
+        public static string WatchdogExeFile { get { return System.IO.Path.Combine(BaseDir, "watchdog-exe.txt"); } }
+        public static string PrefsFile { get { return System.IO.Path.Combine(BaseDir, "prefs.txt"); } }
     }
 
     internal static class Program
@@ -33,6 +69,22 @@ namespace ShutdownTimerApp
                 MessageBox.Show(VersionInfo.Name + " v" + VersionInfo.Version + "\n" + VersionInfo.Description,
                     "版本信息", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
+            }
+            // SYSTEM 看门狗：由计划任务每分钟调用（无窗口）。args[1] = 用户数据目录
+            if (args.Length > 0 && args[0] == "-watchdog")
+            {
+                if (args.Length > 1 && !string.IsNullOrEmpty(args[1])) Paths.SetBaseDir(args[1]);
+                return Watchdog.Run();
+            }
+            // 提权重启入口：注册 SYSTEM 看门狗（用户点一次 UAC）
+            if (args.Length > 0 && args[0] == "-register-watchdog")
+            {
+                return Watchdog.RegisterSelf();
+            }
+            // 环境诊断：写 %TEMP%\shutdown-timer-diag.txt 后退出（供排查锁屏问题）
+            if (args.Length > 0 && args[0] == "-diag")
+            {
+                return Diag.Run();
             }
 
             bool createdNew;
@@ -75,6 +127,45 @@ namespace ShutdownTimerApp
                 log += "state file: " + State.StateFile + "\r\n";
                 Log.Write("selftest", "日志写入测试");
                 log += "log file writable: " + (File.Exists(Log.LogFile) ? "yes" : "no") + "\r\n";
+
+                // 计划任务 COM 往返测试（无害：cmd /c exit 0，十分钟后触发，随即删除）
+                log += "--- task scheduler COM (harmless round trip) ---\r\n";
+                try
+                {
+                    string testName = "\\ShutdownTimerApp_Selftest";
+                    DateTime in10 = DateTime.Now.AddMinutes(10);
+                    string xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>" +
+                        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+                        "<Triggers><TimeTrigger><StartBoundary>" +
+                        in10.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) +
+                        "</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>" +
+                        "<Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType>" +
+                        "<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>" +
+                        "<Settings><Enabled>true</Enabled><Hidden>true</Hidden>" +
+                        "<ExecutionTimeLimit>PT1M</ExecutionTimeLimit></Settings>" +
+                        "<Actions Context=\"Author\"><Exec>" +
+                        "<Command>" + System.IO.Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe") +
+                        "</Command><Arguments>/c exit 0</Arguments></Exec></Actions></Task>";
+                    dynamic sched = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+                    sched.Connect();
+                    dynamic folder = sched.GetFolder("\\");
+                    folder.RegisterTask(testName, xml, 6, null, null, 3, null);
+                    log += "register task: OK\r\n";
+                    try { dynamic t = folder.GetTask(testName); log += "read back task: OK\r\n"; }
+                    catch (Exception exr) { log += "read back task FAIL: " + exr.Message + "\r\n"; }
+                    try { folder.DeleteTask(testName, 0); log += "delete task: OK\r\n"; }
+                    catch (Exception exd) { log += "delete task FAIL: " + exd.Message + "\r\n"; }
+                }
+                catch (Exception ex)
+                {
+                    log += "task scheduler unavailable/denied: " + ex.Message + "\r\n";
+                }
+
+                // SYSTEM 看门狗注册状态（schtasks 查询，退出码 0=存在）
+                log += "watchdog heartbeat fresh: " + (Watchdog.HeartbeatFresh() ? "yes" : "no") + "\r\n";
+                log += "watchdog path match: " + (Watchdog.PathMatches() ? "yes" : "no") + "\r\n";
+
                 log += (result == 0 ? "SELFTEST OK" : "SELFTEST FAIL");
             }
             catch (Exception ex)
@@ -88,11 +179,81 @@ namespace ShutdownTimerApp
         }
     }
 
+    // 环境诊断：写 %TEMP%\shutdown-timer-diag.txt，供排查"锁屏不执行"问题时把内容发回
+    internal static class Diag
+    {
+        public static int Run()
+        {
+            string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "shutdown-timer-diag.txt");
+            var sb = new StringBuilder();
+            sb.AppendLine("ShutdownTimer diag " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+
+            // 系统版本
+            sb.AppendLine("OS: " + Environment.OSVersion + " | 64bit=" + Environment.Is64BitOperatingSystem);
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    if (k != null)
+                        sb.AppendLine("ProductName: " + (k.GetValue("ProductName") ?? "?")
+                            + " | DisplayVersion: " + (k.GetValue("DisplayVersion") ?? "?")
+                            + " | Build: " + (k.GetValue("CurrentBuildNumber") ?? "?"));
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("registry read failed: " + ex.Message); }
+
+            // 是否管理员（当前令牌）
+            bool isAdmin = false;
+            try { isAdmin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator); }
+            catch (Exception ex) { sb.AppendLine("admin check failed: " + ex.Message); }
+            sb.AppendLine("isAdmin(elevated token): " + isAdmin);
+
+            // 计划任务状态（原始输出，勿在意乱码）
+            foreach (string tn in new[] { Watchdog.TaskName, Watchdog.TaskNameRepeat, Watchdog.TaskNameOnce })
+            {
+                string output;
+                int code = ShutdownUtil.RunExe("schtasks.exe", "/query /tn " + tn + " /v /fo LIST", out output);
+                sb.AppendLine("--- schtasks /query " + tn + " exit=" + code + " ---");
+                sb.AppendLine(string.IsNullOrEmpty(output) ? "(empty)" : Truncate(output));
+            }
+
+            // 任务计划服务
+            {
+                string output;
+                int code = ShutdownUtil.RunExe("sc.exe", "query schedule", out output);
+                sb.AppendLine("--- sc query schedule exit=" + code + " ---");
+                sb.AppendLine(string.IsNullOrEmpty(output) ? "(empty)" : Truncate(output));
+            }
+
+            // 数据目录相关
+            sb.AppendLine("exe: " + Application.ExecutablePath);
+            sb.AppendLine("data dir: " + Paths.BaseDir);
+            sb.AppendLine("state exists: " + File.Exists(Paths.StateFile)
+                + " | watchdog marker exists: " + File.Exists(Paths.WatchdogExeFile));
+            try { if (File.Exists(Paths.WatchdogExeFile)) sb.AppendLine("marker: " + File.ReadAllText(Paths.WatchdogExeFile).Trim()); }
+            catch (Exception ex) { sb.AppendLine("marker read failed: " + ex.Message); }
+
+            try { File.WriteAllText(logPath, sb.ToString(), new UTF8Encoding(true)); }
+            catch (Exception ex)
+            {
+                Log.Write("diag", "写入诊断文件失败 " + logPath + "：" + ex.Message);
+                return 2;
+            }
+            return 0;
+        }
+
+        private static string Truncate(string s)
+        {
+            if (s.Length <= 1200) return s;
+            return s.Substring(0, 1200) + "\r\n...(截断)";
+        }
+    }
+
     internal static class State
     {
-        private static readonly string Dir = System.IO.Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ShutdownTimer");
-        public static readonly string StateFile = System.IO.Path.Combine(Dir, "state.txt");
+        // 目录/文件路径统一由 Paths 提供（看门狗以 SYSTEM 运行时可通过命令行覆盖）
+        public static string Dir { get { return Paths.BaseDir; } }
+        public static string StateFile { get { return Paths.StateFile; } }
         private const string TimeFormat = "yyyy-MM-dd HH:mm:ss";
 
         // state 文件 v4 格式：
@@ -188,9 +349,7 @@ namespace ShutdownTimerApp
     // 操作日志：记录安排/取消/执行等关键事件，便于排查"为什么关机了"
     internal static class Log
     {
-        private static readonly string Dir = System.IO.Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ShutdownTimer");
-        public static readonly string LogFile = System.IO.Path.Combine(Dir, "log.txt");
+        public static string LogFile { get { return Paths.LogFile; } }
         private static readonly object _lock = new object();
 
         public static void Write(string evt, string detail)
@@ -199,7 +358,7 @@ namespace ShutdownTimerApp
             {
                 lock (_lock)
                 {
-                    Directory.CreateDirectory(Dir);
+                    Directory.CreateDirectory(Paths.BaseDir);
                     File.AppendAllText(LogFile,
                         DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
                         + " | " + evt + " | " + detail + "\r\n");
@@ -241,15 +400,15 @@ namespace ShutdownTimerApp
             return action != "logoff" && action != "sleep";
         }
 
-        // 生成完整 shutdown 命令（计划任务到点触发用，立即执行）
+        // 生成计划任务动作参数（只含参数，不含 exe 名；由计划任务到点立即执行）
         public static string GetActionCommand(string action)
         {
             switch (action)
             {
-                case "restart": return "shutdown /r /t 0";
-                case "logoff": return "shutdown /l";
-                case "sleep": return "shutdown /h";
-                default: return "shutdown /s /t 0";
+                case "restart": return "/r /t 0";
+                case "logoff": return "/l";
+                case "sleep": return "/h";
+                default: return "/s /t 0";
             }
         }
 
@@ -369,80 +528,547 @@ namespace ShutdownTimerApp
         }
     }
 
-    // ==================== Windows 计划任务（重复计划用） ====================
+    // ==================== Windows 计划任务（COM + XML 注册） ====================
 
-    // 重复计划通过 schtasks 创建系统级计划任务，关机重启后照常执行，不依赖程序运行
+    // 全部计划都注册为 Windows 计划任务，由系统到点执行，不依赖本程序是否运行。
+    // 与 schtasks 命令行相比，直接通过 Task Scheduler COM + XML 注册可以做到：
+    //   1) StartBoundary 用【绝对时刻】（精确到秒、无日期/区域格式问题）；
+    //   2) 开启 WakeToRun：电脑在设定时刻若处于睡眠，会被唤醒执行（schtasks 命令行做不到）；
+    //   3) InteractiveToken 登录类型：锁屏 = 用户仍处于登录状态，任务照常触发，
+    //      且无需存储密码、无需管理员权限（普通用户即可注册自己的任务）。
+    // 注：任务按“仅当前登录用户运行”注册。若用户完全注销（到登录界面）则不会触发；
+    //     锁屏（Win+L）不受影响。若需要“注销后也执行”，需管理员权限注册为 SYSTEM 任务。
     internal static class TaskScheduler
     {
-        public const string TaskName = "ShutdownTimer";
-        private static readonly string Schtasks = "schtasks.exe";
+        public const string TaskName = "ShutdownTimer";          // 重复计划（每天/每周）
+        public const string TaskNameOnce = "ShutdownTimerOnce";  // 一次性计划（关机/重启）
 
-        // 星期几 → schtasks /d 参数（周一到周日）
-        public static string ToSchtasksDay(string dayOfWeek)
+        private const int TASK_CREATE_OR_UPDATE = 6;
+        private const int TASK_LOGON_INTERACTIVE_TOKEN = 3;
+
+        private static dynamic ConnectRootFolder()
         {
-            switch (dayOfWeek)
+            dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+            scheduler.Connect();
+            return scheduler.GetFolder("\\");
+        }
+
+        // 共享设置：允许电池下运行、到点唤醒睡眠中的电脑、错过不补跑（避免用户回来后突然关机）
+        private static string SettingsXml()
+        {
+            return
+                "<Settings>" +
+                "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>" +
+                "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+                "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" +
+                "<AllowHardTerminate>true</AllowHardTerminate>" +
+                "<StartWhenAvailable>false</StartWhenAvailable>" +
+                "<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>" +
+                "<IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>" +
+                "<AllowStartOnDemand>true</AllowStartOnDemand>" +
+                "<Enabled>true</Enabled>" +
+                "<Hidden>false</Hidden>" +
+                "<ExecutionTimeLimit>PT1M</ExecutionTimeLimit>" +
+                "<Priority>7</Priority>" +
+                "<WakeToRun>true</WakeToRun>" +
+                "</Settings>";
+        }
+
+        // 组装任务 XML：触发条件 + 动作（到点立即执行 shutdown /s /t 0 等）
+        private static string TaskXml(string triggerXml, string action)
+        {
+            string shutdown = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System), "shutdown.exe");
+            return
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+                "<RegistrationInfo><Description>ShutdownTimerApp</Description></RegistrationInfo>" +
+                "<Triggers>" + triggerXml + "</Triggers>" +
+                "<Principals><Principal id=\"Author\">" +
+                "<LogonType>InteractiveToken</LogonType>" +
+                "<RunLevel>LeastPrivilege</RunLevel>" +
+                "</Principal></Principals>" +
+                SettingsXml() +
+                "<Actions Context=\"Author\"><Exec>" +
+                "<Command>" + shutdown + "</Command>" +
+                "<Arguments>" + ShutdownUtil.GetActionCommand(action) + "</Arguments>" +
+                "</Exec></Actions>" +
+                "</Task>";
+        }
+
+        // 注册任务（仅当前登录用户可运行，锁屏照常触发；创建/更新同名任务）
+        private static int Register(string taskPath, string xml, out string output)
+        {
+            output = "";
+            try
             {
-                case "MON": return "MON";
-                case "TUE": return "TUE";
-                case "WED": return "WED";
-                case "THU": return "THU";
-                case "FRI": return "FRI";
-                case "SAT": return "SAT";
-                case "SUN": return "SUN";
-                default: return "MON";
+                dynamic folder = ConnectRootFolder();
+                folder.RegisterTask(taskPath, xml, TASK_CREATE_OR_UPDATE,
+                    null, null, TASK_LOGON_INTERACTIVE_TOKEN, null);
+                Log.Write("task", "已注册计划任务 " + taskPath);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                output = "任务计划程序错误：" + ex.Message;
+                Log.Write("task", "注册任务失败 " + taskPath + "：" + ex.Message);
+                return -1;
             }
         }
 
-        // 创建每天 HH:mm 执行的任务
+        // 删除任务
+        private static int Delete(string taskPath, out string output)
+        {
+            output = "";
+            try
+            {
+                dynamic folder = ConnectRootFolder();
+                folder.DeleteTask(taskPath, 0);
+                Log.Write("task", "已删除计划任务 " + taskPath);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                output = "任务计划程序错误：" + ex.Message;
+                Log.Write("task", "删除任务失败 " + taskPath + "：" + ex.Message);
+                return -1;
+            }
+        }
+
+        // ---- 一次性：指定绝对时刻执行（精确到秒） ----
+        public static int CreateOnce(DateTime target, string action, out string output)
+        {
+            string trigger = "<TimeTrigger><StartBoundary>" +
+                target.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) +
+                "</StartBoundary><Enabled>true</Enabled></TimeTrigger>";
+            return Register("\\" + TaskNameOnce, TaskXml(trigger, action), out output);
+        }
+
+        // 解析 "HH:mm" → 今天/明天下一次到达该时刻的 DateTime
+        private static DateTime NextTimeOfDay(string time)
+        {
+            string[] p = time.Split(':');
+            int h = 0, m = 0;
+            if (p.Length > 0) int.TryParse(p[0], out h);
+            if (p.Length > 1) int.TryParse(p[1], out m);
+            if (h < 0 || h > 23) h = 0;
+            if (m < 0 || m > 59) m = 0;
+            DateTime next = DateTime.Today.AddHours(h).AddMinutes(m);
+            if (next <= DateTime.Now) next = next.AddDays(1);
+            return next;
+        }
+
+        // ---- 每天 HH:mm 执行 ----
         public static int CreateDaily(string time, string action, out string output)
         {
-            string tr = "\"" + ShutdownUtil.GetActionCommand(action) + "\"";
-            string args = "/create /tn " + TaskName + " /tr " + tr
-                + " /sc daily /st " + time + " /f";
-            return ShutdownUtil.RunExe(Schtasks, args, out output);
+            DateTime first = NextTimeOfDay(time);
+            string trigger = "<DailyTrigger><StartBoundary>" +
+                first.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) +
+                "</StartBoundary><DaysInterval>1</DaysInterval>" +
+                "<Enabled>true</Enabled></DailyTrigger>";
+            return Register("\\" + TaskName, TaskXml(trigger, action), out output);
         }
 
-        // 创建每周指定星期几 HH:mm 执行的任务
+        // ---- 每周指定星期几 HH:mm 执行 ----
         public static int CreateWeekly(string dayOfWeek, string time, string action, out string output)
         {
-            string tr = "\"" + ShutdownUtil.GetActionCommand(action) + "\"";
-            string args = "/create /tn " + TaskName + " /tr " + tr
-                + " /sc weekly /d " + ToSchtasksDay(dayOfWeek) + " /st " + time + " /f";
-            return ShutdownUtil.RunExe(Schtasks, args, out output);
+            DateTime first = NextTimeOfDay(time);
+            int want = DayIndex(dayOfWeek);
+            for (int i = 0; i < 8; i++)
+            {
+                if ((int)first.DayOfWeek == want) break;   // DayOfWeek: Sunday=0 ... Saturday=6
+                first = first.AddDays(1);
+            }
+            string trigger = "<WeeklyTrigger><StartBoundary>" +
+                first.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) +
+                "</StartBoundary><DaysOfWeek><" + ToXmlDay(dayOfWeek) +
+                "/></DaysOfWeek><WeeksInterval>1</WeeksInterval>" +
+                "<Enabled>true</Enabled></WeeklyTrigger>";
+            return Register("\\" + TaskName, TaskXml(trigger, action), out output);
         }
 
-        // 一次性计划任务名（非重复关机/重启用，与重复计划任务 ShutdownTimer 区分）
-        public const string TaskNameOnce = "ShutdownTimerOnce";
-
-        // 创建一次性计划任务（非重复关机/重启：到点立即执行 shutdown /s /t 0）。
-        // 不用 shutdown /t 系统倒计时——Win11 会弹"即将注销你的登录"固定误导文案，
-        // 任何程序都改不了；计划任务到点立即执行则完全不弹系统倒计时通知
-        public static int CreateOnce(string time, string action, out string output)
+        // "MON".."SUN" → XML 元素名 Monday..Sunday
+        private static string ToXmlDay(string dayOfWeek)
         {
-            string tr = "\"" + ShutdownUtil.GetActionCommand(action) + "\"";
-            string args = "/create /tn " + TaskNameOnce + " /tr " + tr
-                + " /sc once /st " + time + " /f";
-            return ShutdownUtil.RunExe(Schtasks, args, out output);
+            switch (dayOfWeek)
+            {
+                case "TUE": return "Tuesday";
+                case "WED": return "Wednesday";
+                case "THU": return "Thursday";
+                case "FRI": return "Friday";
+                case "SAT": return "Saturday";
+                case "SUN": return "Sunday";
+                default: return "Monday";
+            }
         }
 
-        // 删除一次性计划任务
+        // "MON".."SUN" → DayOfWeek 数值（Sunday=0 ... Saturday=6）
+        public static int DayIndex(string dayOfWeek)
+        {
+            switch (dayOfWeek)
+            {
+                case "TUE": return 2;
+                case "WED": return 3;
+                case "THU": return 4;
+                case "FRI": return 5;
+                case "SAT": return 6;
+                case "SUN": return 0;
+                default: return 1; // MON
+            }
+        }
+
+        // ---- 删除 ----
         public static int DeleteOnce(out string output)
         {
-            return ShutdownUtil.RunExe(Schtasks, "/delete /tn " + TaskNameOnce + " /f", out output);
+            return Delete("\\" + TaskNameOnce, out output);
         }
 
-        // 删除任务
         public static int Delete(out string output)
         {
-            return ShutdownUtil.RunExe(Schtasks, "/delete /tn " + TaskName + " /f", out output);
+            return Delete("\\" + TaskName, out output);
         }
 
-        // 任务是否存在（query 退出码 0 = 存在）
+        // 重复计划任务是否存在
         public static bool Exists()
         {
-            string output;
-            int code = ShutdownUtil.RunExe(Schtasks, "/query /tn " + TaskName, out output);
-            return code == 0;
+            try
+            {
+                dynamic folder = ConnectRootFolder();
+                dynamic task = folder.GetTask("\\" + TaskName);
+                return task != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
+    // ==================== SYSTEM 看门狗（锁屏也能关机/重启） ====================
+
+    // 根因：Windows 桌面被锁定（Win+L）后，从【用户会话】发起的关机会被系统拒绝——
+    // shutdown.exe / ExitWindowsEx / InitiateSystemShutdownEx 在锁屏时都会失败，
+    // 所以无论系统倒计时还是"以当前用户运行"的计划任务，锁定后统统失效（v1.0~v1.2 均栽于此）。
+    // 解决办法：关机命令改由 SYSTEM（LocalSystem）身份执行——系统上下文与用户会话是否锁定无关。
+    //
+    // 方案（v1.3）：
+    //   - 注册一个每分钟触发一次、以 SYSTEM 运行的计划任务 ShutdownTimerWatchdog，
+    //     每次运行本程序 -watchdog 无窗口模式；
+    //   - 看门狗读取计划文件 state.txt，到点即以 SYSTEM 身份执行 shutdown /s|/r /t 0；
+    //   - 注册只需首次点「安排关机」时弹一次 UAC（schtasks /ru SYSTEM，需管理员），
+    //     之后所有安排/取消都无需提权（取消 = 清空计划文件即可）。
+    //   - 因此：锁屏、本程序退出、重启电脑、甚至用户完全注销后，都照常执行。
+    // 精度：看门狗每分钟检查一次，实际执行比设定时刻晚不超过约 1 分钟；
+    //       若电脑当时处于睡眠/关机而错过（超过 3 分钟宽限），不补执行，避免唤醒后突然关机。
+    internal static class Watchdog
+    {
+        public const string TaskName = "ShutdownTimerWatchdog";
+        public const string TaskNameRepeat = "ShutdownTimer";    // 旧版重复计划任务（清理用）
+        public const string TaskNameOnce = "ShutdownTimerOnce";  // 旧版一次性任务（清理用）
+
+        // 错过宽限：超过设定时刻 3 分钟仍未执行则视为错过（电脑可能在睡眠/关机）。
+        // 主程序对重复注销/睡眠的触发同样沿用此窗口（见 MainForm.Timer_Tick）。
+        internal static readonly TimeSpan Grace = TimeSpan.FromMinutes(3);
+
+        // ---- 主入口：由 SYSTEM 计划任务每分钟调用一次（无窗口）----
+        public static int Run()
+        {
+            try
+            {
+                // 心跳：每次运行都更新（无论有无计划）。
+                // 主程序（普通权限）无法直接查询 SYSTEM 任务（UAC 下对 SYSTEM 任务
+                // 查询会被拒/隐藏），用心跳新鲜度判断看门狗是否在跑。
+                try
+                {
+                    Directory.CreateDirectory(Paths.BaseDir);
+                    File.WriteAllText(Paths.HeartbeatFile,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+                }
+                catch { }
+
+                DateTime? target = State.ReadTarget();
+                if (!target.HasValue) return 0;
+
+                string action = State.ReadAction();
+                if (action == "logoff" || action == "sleep")
+                    return 0; // 注销/睡眠需要交互会话，由主程序到点触发（见 MainForm.Timer_Tick）
+
+                string repeat = State.ReadRepeat();
+                DateTime now = DateTime.Now;
+
+                if (repeat == "none")
+                {
+                    // ---- 一次性关机/重启 ----
+                    if (now < target.Value) return 0;
+                    if (now > target.Value + Grace)
+                    {
+                        // 电脑当时睡眠/关机而错过：不补执行，清空计划
+                        State.Clear();
+                        Log.Write("watchdog", "错过一次性" + ShutdownUtil.GetActionName(action)
+                            + "（设定 " + target.Value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                            + "，超过宽限期未执行，已清空计划）");
+                        return 0;
+                    }
+                    ExecuteSystemShutdown(action);
+                    State.Clear();
+                    Log.Write("watchdog", "已执行" + ShutdownUtil.GetActionName(action)
+                        + "（一次性，SYSTEM 身份）");
+                    return 0;
+                }
+
+                // ---- 重复计划（每天/每周） ----
+                bool dayMatch = repeat == "daily"
+                    || (int)now.DayOfWeek == TaskScheduler.DayIndex(State.ReadDayOfWeek());
+                if (!dayMatch) return 0;
+                DateTime todayTime = now.Date.AddHours(target.Value.Hour).AddMinutes(target.Value.Minute);
+                if (now < todayTime) return 0;
+                if (now > todayTime + Grace) return 0; // 错过当天窗口不补（明天照常）
+                if (FiredToday()) return 0;
+                ExecuteSystemShutdown(action);
+                MarkFiredToday();
+                Log.Write("watchdog", "已执行" + ShutdownUtil.GetActionName(action)
+                    + "（" + (repeat == "daily" ? "每天" : "每周") + "，SYSTEM 身份）");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Log.Write("watchdog", "异常：" + ex.Message);
+                return 1;
+            }
+        }
+
+        private static void ExecuteSystemShutdown(string action)
+        {
+            string args = action == "restart" ? "/r /t 0" : "/s /t 0";
+            string outText;
+            int code = ShutdownUtil.Run(args, out outText); // SYSTEM 令牌自带 SeShutdownPrivilege
+            Log.Write("watchdog", action + " 执行退出码=" + code);
+        }
+
+        // ---- 注册（需管理员，UAC 弹一次）----
+
+        // 提权子进程入口：注册/更新看门狗任务，并把用户数据目录固化进任务命令行
+        public static int RegisterSelf()
+        {
+            string outText;
+            int code = RegisterViaCom(out outText);
+            if (code != 0)
+            {
+                // COM 失败时退回 schtasks（尽力而为；schtasks /tr 引号解析会把
+                // Execute 存成带引号路径，通常仍可执行，但不如 COM 干净）
+                Log.Write("watchdog", "COM 注册失败，尝试 schtasks：code=" + code + " " + outText);
+                code = RegisterViaSchtasks(out outText);
+            }
+            if (code != 0)
+            {
+                Log.Write("watchdog", "注册看门狗失败 code=" + code + " " + outText);
+                return code;
+            }
+            try
+            {
+                Directory.CreateDirectory(Paths.BaseDir);
+                File.WriteAllText(Paths.WatchdogExeFile, Application.ExecutablePath);
+            }
+            catch { }
+            Log.Write("watchdog", "看门狗已注册（SYSTEM，每分钟）：" + Application.ExecutablePath);
+            return 0;
+        }
+
+        // COM + XML 注册 SYSTEM 分钟任务。XML 中 Command/Arguments 是独立元素，
+        // 不存在 schtasks /tr 的引号嵌套解析问题（实测 schtasks 会把 Execute 存成
+        // 带引号的路径，对含空格路径不可靠）；以 LocalSystem (S-1-5-18) 运行，
+        // 无需密码，要求管理员权限——本方法只在 UAC 提权子进程中调用。
+        public static int RegisterViaCom(out string output)
+        {
+            output = "";
+            try
+            {
+                string xml =
+                    "<?xml version=\"1.0\" encoding=\"UTF-16\"?>" +
+                    "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+                    "<RegistrationInfo><Description>ShutdownTimerApp SYSTEM watchdog</Description></RegistrationInfo>" +
+                    "<Triggers><TimeTrigger><StartBoundary>2001-01-01T00:00:00</StartBoundary>" +
+                    "<Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>" +
+                    "<Enabled>true</Enabled></TimeTrigger></Triggers>" +
+                    "<Principals><Principal id=\"Author\"><UserId>S-1-5-18</UserId>" +
+                    "<LogonType>Password</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>" +
+                    "<Settings>" +
+                    "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>" +
+                    "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+                    "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" +
+                    "<StartWhenAvailable>false</StartWhenAvailable>" +
+                    "<ExecutionTimeLimit>PT1M</ExecutionTimeLimit>" +
+                    "<Enabled>true</Enabled><Hidden>false</Hidden>" +
+                    "</Settings>" +
+                    "<Actions Context=\"Author\"><Exec>" +
+                    "<Command>" + Application.ExecutablePath + "</Command>" +
+                    "<Arguments>-watchdog \"" + Paths.BaseDir + "\"</Arguments>" +
+                    "</Exec></Actions></Task>";
+
+                dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+                scheduler.Connect();
+                dynamic folder = scheduler.GetFolder("\\");
+                // TASK_CREATE_OR_UPDATE=6；TASK_LOGON_SERVICE_ACCOUNT=5（SYSTEM，免密码）
+                folder.RegisterTask("\\" + TaskName, xml, 6, null, null, 5, null);
+                Log.Write("task", "已注册看门狗计划任务（COM/SYSTEM）");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                output = "任务计划程序错误：" + ex.Message;
+                Log.Write("task", "COM 注册看门狗失败：" + ex.Message);
+                return -1;
+            }
+        }
+
+        // schtasks 注册 SYSTEM 分钟任务（/ru SYSTEM 无需密码；要求管理员权限）
+        public static int RegisterViaSchtasks(out string output)
+        {
+            // 任务命令行： <exe> -watchdog "<用户数据目录>"
+            string cmd = "\"" + Application.ExecutablePath + "\" -watchdog \"" + Paths.BaseDir + "\"";
+            string args = "/create /tn " + TaskName + " /tr \"" + cmd + "\""
+                + " /sc minute /mo 1 /ru SYSTEM /f";
+            return ShutdownUtil.RunExe("schtasks.exe", args, out output);
+        }
+
+        // ---- 状态查询（主程序用）----
+        // 重要：普通（非提升）进程对「以 SYSTEM 运行且 RunLevel=HighestAvailable 的任务」
+        // 查询会被拒绝访问 / 静默隐藏（实测：schtasks 拒绝访问、COM GetTask E_ACCESSDENIED、
+        // CIM NOT FOUND），而系统内置 SYSTEM 任务（\Microsoft\Windows\...）对普通用户可见。
+        // 因此主程序不能用任务查询判断看门狗状态，改用【心跳文件新鲜度】：
+        // watchdog 每分钟运行都会写 heartbeat.txt，新鲜 = 任务存在且确实在跑。
+
+        // 心跳是否新鲜（最近 5 分钟内 watchdog 运行过）
+        public static bool HeartbeatFresh()
+        {
+            try
+            {
+                if (!File.Exists(Paths.HeartbeatFile)) return false;
+                string s = File.ReadAllText(Paths.HeartbeatFile).Trim();
+                DateTime t;
+                if (!DateTime.TryParseExact(s, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out t)) return false;
+                return DateTime.Now - t < TimeSpan.FromMinutes(5);
+            }
+            catch { return false; }
+        }
+
+        // 任务真实存在性：只能在提权上下文可靠查询（RegisterSelf/诊断用）。
+        // 主程序普通权限下对 SYSTEM 任务恒返回 false，勿用于就绪判断。
+        public static bool IsRegistered()
+        {
+            try
+            {
+                dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+                scheduler.Connect();
+                dynamic folder = scheduler.GetFolder("\\");
+                dynamic task = folder.GetTask("\\" + TaskName);
+                return task != null;
+            }
+            catch { return false; }
+        }
+
+        public static bool PathMatches()
+        {
+            try
+            {
+                string s = File.ReadAllText(Paths.WatchdogExeFile).Trim();
+                return string.Equals(s, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        // 需要（重新）注册：注册路径不匹配，或心跳过期（任务被删/停/exe 移动）
+        public static bool NeedsRegistration()
+        {
+            return !PathMatches() || !HeartbeatFresh();
+        }
+
+        // 看门狗就绪：注册路径一致且心跳新鲜（每分钟确实在跑）
+        public static bool IsReady()
+        {
+            return PathMatches() && HeartbeatFresh();
+        }
+
+        // 弹 UAC 以管理员身份重跑 -register-watchdog；返回注册是否成功
+        public static bool RequestRegistration()
+        {
+            int exitCode = -1;
+            try
+            {
+                var psi = new ProcessStartInfo(Application.ExecutablePath, "-register-watchdog")
+                {
+                    Verb = "runas",
+                    UseShellExecute = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    p.WaitForExit();
+                    exitCode = p.ExitCode;
+                }
+            }
+            catch
+            {
+                return false; // 用户拒绝 UAC 或启动失败
+            }
+            // 提权子进程 RegisterTask 成功即注册成功（返回 0，内部已 Log）。
+            // 心跳首拍出现在下一个整分钟，IsReady() 会在 ≤1 分钟内自动转 true，
+            // 不需要在这里等待任务查询（普通权限也查不到 SYSTEM 任务）。
+            Log.Write("watchdog", "注册请求完成 exitCode=" + exitCode);
+            return exitCode == 0;
+        }
+
+        // ---- 用户偏好 ----
+        // 用户选择"跳过注册"后记住，不再每次询问；可从托盘菜单随时手动注册
+
+        public static bool SkipPrompt
+        {
+            get
+            {
+                try
+                {
+                    if (!File.Exists(Paths.PrefsFile)) return false;
+                    return File.ReadAllText(Paths.PrefsFile).Trim().Contains("skipWatchdogPrompt=1");
+                }
+                catch { return false; }
+            }
+            set
+            {
+                try
+                {
+                    Directory.CreateDirectory(Paths.BaseDir);
+                    File.WriteAllText(Paths.PrefsFile, value ? "skipWatchdogPrompt=1" : "");
+                }
+                catch { }
+            }
+        }
+
+        // ---- 今日已执行标记（重复计划防重复触发）----
+
+        public static bool FiredToday()
+        {
+            try
+            {
+                string s = File.ReadAllText(Paths.LastFiredFile).Trim();
+                return s == DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+            }
+            catch { return false; }
+        }
+
+        public static void MarkFiredToday()
+        {
+            try
+            {
+                Directory.CreateDirectory(Paths.BaseDir);
+                File.WriteAllText(Paths.LastFiredFile, DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture));
+            }
+            catch { }
+        }
+
+        // 新计划或取消时重置"今日已执行"标记
+        public static void ResetFiredToday()
+        {
+            try { if (File.Exists(Paths.LastFiredFile)) File.Delete(Paths.LastFiredFile); } catch { }
         }
     }
 
@@ -945,8 +1571,9 @@ namespace ShutdownTimerApp
         private ContextMenuStrip _trayMenu;
         private bool _reallyExit;
 
-        // 注销/睡眠由程序到点触发，防重复
-        private bool _localActionFired;
+        // 注销/睡眠由程序到点触发，防重复：记录最近一次触发的日期（yyyyMMdd）。
+        // 同一天不重复触发；跨天（每天/每周重复计划）自动恢复可触发。
+        private string _lastLocalFireDay;
 
         // 到点前 30 秒提醒已显示（安排新计划时重置）
         private bool _reminderShown;
@@ -1034,6 +1661,10 @@ namespace ShutdownTimerApp
             itemCancel.Click += (s, e) => CancelPlan();
             _trayMenu.Items.Add(itemCancel);
 
+            var itemRegister = new ToolStripMenuItem("注册锁屏执行器（一次 UAC）");
+            itemRegister.Click += (s, e) => RegisterWatchdogFromTray();
+            _trayMenu.Items.Add(itemRegister);
+
             _trayMenu.Items.Add(new ToolStripSeparator());
 
             var itemAbout = new ToolStripMenuItem("关于");
@@ -1060,6 +1691,28 @@ namespace ShutdownTimerApp
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
+        }
+
+        // 托盘菜单：手动注册 SYSTEM 看门狗（锁屏执行器），并清除"跳过"偏好
+        private void RegisterWatchdogFromTray()
+        {
+            if (!MessageBox.Show(
+                    "注册后，关机/重启由系统后台（SYSTEM）在设定时刻执行，"
+                    + "锁屏（Win+L）时也能准时生效。\n\n"
+                    + "将弹出一次管理员授权（UAC），点「是」即可。",
+                    "注册锁屏执行器", MessageBoxButtons.OKCancel, MessageBoxIcon.Information)
+                    .Equals(DialogResult.OK)) return;
+            if (Watchdog.RequestRegistration())
+            {
+                Watchdog.SkipPrompt = false;
+                MessageBox.Show("锁屏执行器已就绪。今后安排的关机/重启在锁屏时也能执行。",
+                    "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            else
+            {
+                MessageBox.Show("注册失败：可能未授权（UAC 点了否），或被系统策略阻止。",
+                    "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1474,23 +2127,65 @@ namespace ShutdownTimerApp
                 }
             }
 
-            // 到点处理：非重复的注销/睡眠 → 程序触发一次后清空；
-            // 非重复的关机/重启 → 由一次性计划任务执行（程序不干预，避免系统"注销"误导文案）；
-            // 重复计划（daily/weekly）→ 由 Windows 计划任务托管，无需程序干预
-            if (target.HasValue && target.Value <= DateTime.Now)
+            // 到点处理：
+            //  - 关机/重启：执行链 = 看门狗（SYSTEM）> 用户级计划任务 > 程序到点直发兜底。
+            //    锁屏时只有看门狗（SYSTEM）能生效；程序兜底针对不锁屏场景（如任务创建失败）。
+            //  - 注销/睡眠：需要交互会话，由本程序到点触发；重复计划另有用户级任务托管（双保险）。
+            //    程序触发后【仅一次性计划】清空 state——重复计划保留，界面持续显示计划，
+            //    避免出现"界面显示未安排、后台任务每天仍在注销"的幽灵计划。
+            string today = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+            if (target.HasValue && _lastLocalFireDay != today)
             {
                 string action = State.ReadAction();
+                string repeat = State.ReadRepeat();
+                DateTime now = DateTime.Now;
 
-                if (!_localActionFired && !ShutdownUtil.SupportsDelay(action))
+                // 到点判定分三类：
+                //  一次性        → target 精确时刻已到；
+                //  重复关机/重启 → 由看门狗或用户级计划任务触发，主程序不重复执行；
+                //  重复注销/睡眠 → 按"当天目标时刻"窗口触发（state.target 只是首次时刻、可能在过去）。
+                //                 同看门狗语义：错过当天窗口（>3 分钟）不补执行，避免开机/唤醒后突然注销。
+                bool due;
+                if (repeat == "none")
                 {
-                    // 注销/睡眠（非重复）：程序触发一次后清空。
-                    // 重复计划（daily/weekly）已由 Windows 计划任务托管，无需程序干预。
-                    _localActionFired = true;
+                    due = target.Value <= now;
+                }
+                else if (ShutdownUtil.SupportsDelay(action))
+                {
+                    due = false;
+                }
+                else
+                {
+                    bool dayMatch = repeat == "daily"
+                        || (int)now.DayOfWeek == TaskScheduler.DayIndex(State.ReadDayOfWeek());
+                    DateTime todayTime = now.Date.AddHours(target.Value.Hour).AddMinutes(target.Value.Minute);
+                    due = dayMatch && now >= todayTime && now <= todayTime + Watchdog.Grace;
+                }
+
+                if (due && !ShutdownUtil.SupportsDelay(action))
+                {
+                    // 注销/睡眠：程序触发（每天至多一次）；一次性执行后清空计划
+                    _lastLocalFireDay = today;
                     string outText;
                     string actionName = ShutdownUtil.GetActionName(action);
                     ShutdownUtil.Run(ShutdownUtil.GetActionArg(action), out outText);
-                    State.Clear();
-                    Log.Write("executed", actionName + "（程序触发）");
+                    if (repeat == "none")
+                    {
+                        State.Clear();
+                        _reminderShown = true;
+                    }
+                    Log.Write("executed", actionName + "（程序触发"
+                        + (repeat == "none" ? "）" : "，" + GetRepeatName(repeat) + "）"));
+                }
+                else if (due && repeat == "none")
+                {
+                    // 关机/重启（一次性）程序兜底：直接用 Win32 API 发起（timeout=0，无倒计时通知）。
+                    // 不清空 state——若锁屏场景下本兜底无效，SYSTEM 看门狗下一分钟仍会接管。
+                    _lastLocalFireDay = today;
+                    string errText;
+                    int err = ShutdownUtil.InitiateShutdown(action, 0, out errText);
+                    Log.Write("executed", ShutdownUtil.GetActionName(action)
+                        + "（程序兜底，Win32 err=" + err + " " + errText + "）");
                 }
             }
         }
@@ -1547,7 +2242,7 @@ namespace ShutdownTimerApp
                 lblStatusMain.Font = _fontStatus;
                 lblStatusMain.Text = (repeat == "weekly" ? GetDayName(State.ReadDayOfWeek()) : "每天") + " " + time;
                 lblStatusMain.ForeColor = Theme.Success;
-                lblStatusSub.Text = actionName + "（" + GetRepeatName(repeat) + "重复，系统计划任务）";
+                lblStatusSub.Text = actionName + "（" + GetRepeatName(repeat) + "重复，系统后台执行）";
                 lblStatusSub.ForeColor = Theme.TextDim;
                 return;
             }
@@ -1607,47 +2302,86 @@ namespace ShutdownTimerApp
             }
 
             bool repeatPlan = repeat != "none";
-            string dayOfWeek = "MON";
+            string dayOfWeek = repeatPlan ? GetSelectedDayOfWeek() : "MON";
+            bool needSystem = ShutdownUtil.SupportsDelay(action); // 关机/重启
 
-            if (repeatPlan)
+            // ---- 执行器选择（安排永不因注册失败而中断）----
+            // 1) 首选：SYSTEM 看门狗（锁屏/注销都能执行）——注册为可选，可跳过；
+            // 2) 否则：注册"以当前用户运行"的计划任务（不锁屏时正常生效，v1.2 机制）；
+            // 3) 无论如何：程序运行期间另有到点直发兜底（见 Timer_Tick），不锁屏时保底。
+            bool watchdogReady = false;
+            if (needSystem && !Watchdog.IsReady() && !Watchdog.SkipPrompt)
             {
-                // 重复计划：创建 Windows 计划任务，系统级托管，关机重启后照常执行
-                dayOfWeek = GetSelectedDayOfWeek();
-                string time = target.ToString("HH:mm", CultureInfo.InvariantCulture);
-                string outText;
-                int code = repeat == "weekly"
-                    ? TaskScheduler.CreateWeekly(dayOfWeek, time, action, out outText)
-                    : TaskScheduler.CreateDaily(time, action, out outText);
-                if (code != 0)
+                DialogResult r = MessageBox.Show(
+                    "推荐注册“锁屏执行器”：让关机/重启由系统后台（SYSTEM）执行，"
+                    + "这样锁屏（Win+L）时也能准时关机。\n\n"
+                    + "注册需要一次管理员授权（UAC），只需一次，之后无需再授权。\n\n"
+                    + "点「否」跳过注册——本次仍会正常安排，但不锁屏时才能保证准时执行。",
+                    "定时关机助手",
+                    MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                if (r == DialogResult.Cancel) return;
+                if (r == DialogResult.Yes)
                 {
-                    MessageBox.Show("创建计划任务失败（错误码 " + code + "）：\n" + outText,
-                        "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    Log.Write("schedule", "创建计划任务失败 code=" + code + " " + outText);
-                    return;
+                    if (Watchdog.RequestRegistration())
+                    {
+                        watchdogReady = true;
+                        Log.Write("schedule", "锁屏执行器（SYSTEM 看门狗）注册成功");
+                    }
+                    else
+                    {
+                        MessageBox.Show("注册失败（可能 UAC 点了否，或被系统策略阻止）。\n"
+                            + "本次仍按普通方式安排。可从托盘菜单「注册锁屏执行器」稍后重试。",
+                            "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }
+                else
+                {
+                    Watchdog.SkipPrompt = true; // 记住选择，不再每次询问
                 }
             }
-            else if (ShutdownUtil.SupportsDelay(action))
+            else if (needSystem && Watchdog.IsReady())
             {
-                // 关机/重启（非重复）：创建一次性计划任务，到点立即执行 shutdown /s /t 0，
-                // 程序退出后仍生效。不用 shutdown /t 系统倒计时——Win11 会弹
-                // "即将注销你的登录"固定误导文案（/s 实际是关机不是注销），
-                // 只有计划任务立即执行才能彻底规避系统通知
+                watchdogReady = true;
+            }
+
+            if (needSystem && watchdogReady)
+            {
+                // 看门狗模式：只写计划文件由 SYSTEM 执行；清理旧版用户级任务
                 string outText;
-                string time = target.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
-                int code = TaskScheduler.CreateOnce(time, action, out outText);
-                if (code != 0)
-                {
-                    MessageBox.Show("创建计划任务失败（错误码 " + code + "）：\n" + outText,
-                        "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    Log.Write("schedule", "创建计划任务失败 code=" + code + " " + outText);
-                    return;
-                }
+                TaskScheduler.Delete(out outText);
+                TaskScheduler.DeleteOnce(out outText);
             }
             else
             {
-                // 注销/睡眠（非重复）：shutdown 不支持延迟，记录计划由程序到点触发
-                _localActionFired = false;
+                // 普通模式：注册"以当前用户运行"的计划任务（未锁屏时生效）
+                if (repeatPlan || needSystem)
+                {
+                    string outText;
+                    int code;
+                    if (repeatPlan)
+                    {
+                        string time = target.ToString("HH:mm", CultureInfo.InvariantCulture);
+                        code = repeat == "weekly"
+                            ? TaskScheduler.CreateWeekly(dayOfWeek, time, action, out outText)
+                            : TaskScheduler.CreateDaily(time, action, out outText);
+                    }
+                    else
+                    {
+                        code = TaskScheduler.CreateOnce(target, action, out outText);
+                    }
+                    if (code != 0)
+                    {
+                        // 任务创建失败不阻断安排——程序到点直发仍可兜底（不锁屏时）
+                        Log.Write("schedule", "计划任务创建失败（依赖程序兜底）code=" + code + " " + outText);
+                    }
+                }
             }
+
+            // 新计划重置程序内触发标记（重启程序后也能在到点时兜底）
+            if (!repeatPlan) _lastLocalFireDay = null;
+
+            // 新计划重置"今日已执行"标记（避免同一天重新安排后被旧标记挡住）
+            Watchdog.ResetFiredToday();
 
             State.SaveTarget(target, action, repeat, dayOfWeek);
             _reminderShown = false;
@@ -1674,54 +2408,30 @@ namespace ShutdownTimerApp
             CancelPlan();
         }
 
-        // 取消当前计划：重复计划删系统计划任务，非重复计划删一次性计划任务。返回是否有计划被取消
+        // 取消当前计划：清空计划文件即可（看门狗读到空计划即不再执行）。
+        // 顺带清理旧版注册的一次性/重复计划任务。返回是否有计划被取消
         private bool CancelPlan()
         {
-            string repeat = State.ReadRepeat();
-            string outText;
-
-            if (repeat != "none")
-            {
-                // 重复计划：删除 Windows 计划任务
-                int code = TaskScheduler.Delete(out outText);
-                if (code == 0)
-                {
-                    MessageBox.Show("已取消重复计划（删除计划任务）。", "定时关机助手",
-                        MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    Log.Write("cancel", "已删除计划任务 " + TaskScheduler.TaskName);
-                }
-                else
-                {
-                    MessageBox.Show("删除计划任务失败（错误码 " + code + "）：\n" + outText,
-                        "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    Log.Write("cancel", "删除计划任务失败 code=" + code + " " + outText);
-                }
-                State.Clear();
-                _localActionFired = true;
-                _reminderShown = true;
-                RefreshStatus();
-                return code == 0;
-            }
-
-            // 非重复计划：删除一次性计划任务（关机/重启）。注销/睡眠无系统计划，删除会失败 → 提示无计划
-            int c2 = TaskScheduler.DeleteOnce(out outText);
-            if (c2 == 0)
-            {
-                MessageBox.Show("已取消定时关机。", "定时关机助手",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-                Log.Write("cancel", "已删除一次性计划任务 " + TaskScheduler.TaskNameOnce);
-            }
-            else
-            {
-                MessageBox.Show("没有检测到待执行的关机计划。", "提示",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-                Log.Write("cancel", "尝试取消但无计划任务");
-            }
+            DateTime? had = State.ReadTarget();
             State.Clear();
-            _localActionFired = true;
+            Watchdog.ResetFiredToday();
+            // 取消后同一天不再触发残留 state（防 Clear 失败/竞态时旧计划被立即执行）
+            _lastLocalFireDay = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
             _reminderShown = true;
+
+            // 清理旧版任务（忽略失败：可能不存在）
+            string outText;
+            TaskScheduler.Delete(out outText);
+            TaskScheduler.DeleteOnce(out outText);
+
             RefreshStatus();
-            return c2 == 0;
+            MessageBox.Show(had.HasValue
+                ? "已取消定时操作。"
+                : "当前没有待执行的定时操作。",
+                "定时关机助手", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            Log.Write("cancel", "取消计划：" + (had.HasValue
+                ? had.Value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) : "无计划"));
+            return had.HasValue;
         }
     }
 }
